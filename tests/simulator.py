@@ -70,8 +70,10 @@ def check_export(test, docs, udid, key):
     fixture = docs / "export-fixture"
     first = fixture / "first" / "sample.jpg"
     second = fixture / "second" / "sample.jpg"
-    for target, source in [(first, "海边.jpg"), (second, "01相机.jpg")]:
-        target.parent.mkdir(parents=True)
+    large = fixture / "first" / "large.png"
+    for target, source in [(first, "海边.jpg"), (second, "01相机.jpg"), (large, "合照.png"),
+                           (fixture / "unfiled.jpg", "海边.jpg")]:
+        target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(test.root / "samples" / "A 旅行" / source, target)
     pair = test.root / "export.key"
     pair.write_text(key.hex() + "\n")
@@ -82,7 +84,7 @@ def check_export(test, docs, udid, key):
     occupied.mkdir()
     (occupied / "existing.txt").write_text("existing fixture")
     sim("launch", "--terminate-running-process", udid, BUNDLE, "--audit", "--test-usb")
-    with Cable(test, 29843) as cable:
+    with Cable(test, 29843, parallel=True) as cable:
         route = ["--test-mux", cable.path, "--device", hashlib.sha256(cable.serial.encode()).hexdigest()[:24],
                  "--key", pair]
         def catalog():
@@ -96,17 +98,68 @@ def check_export(test, docs, udid, key):
         wait_for(permission_required, 20)
         sim("launch", "--terminate-running-process", udid, BUNDLE, "--test-usb", "--test-export")
         wait_for((fixture / "ready").exists, 40)
+        awake = docs / "screen-awake.json"
+        wait_for(lambda: awake.exists() and json.loads(awake.read_text()) is True, 10)
         albums = wait_for(catalog, 20)["albums"]
-        chosen_titles = {"重名相簿", "跨相簿", "空相簿"}
+        chosen_titles = {"重名相簿", "跨相簿", "空相簿", "导出队列", "后续相簿"}
         chosen = [a for a in albums if a["title"] in chosen_titles]
-        assert {a["title"]: a["count"] for a in chosen} == {"重名相簿": 2, "跨相簿": 1, "空相簿": 0}
+        assert {a["title"]: a["count"] for a in chosen} == {
+            "重名相簿": 3, "跨相簿": 1, "空相簿": 0, "导出队列": 1, "后续相簿": 1}
         assert all([f["title"] for f in a["folders"]] == ["导出测试", "第二层"] for a in chosen)
         assert any(a["title"] == "不导出" and a["count"] == 1 for a in albums)
         selected = json.dumps([album["id"] for album in chosen])
-        result = subprocess.run([GO, "export", *route, "--out", destination], input=selected,
-                                text=True, capture_output=True, check=True, timeout=40)
-        result = json.loads(result.stdout)
-    assert (result["status"], result["verified"], result["files"]) == ("complete", 3, 3)
+        def run_export(target, selection=selected):
+            proc = subprocess.run([GO, "export", *route, "--out", target], input=selection,
+                                  text=True, capture_output=True, check=True, timeout=45)
+            return json.loads(proc.stdout)
+
+        unfiled, = [album for album in albums if album.get("unfiled")]
+        expected = json.loads((fixture / "ready").read_text())
+        selection = json.dumps([unfiled["id"]])
+        unfiled_output = test.root / "unfiled-export"
+        unfiled_output.mkdir()
+        library = run_export(unfiled_output, selection)
+        assert library["status"] == "complete" and library["verified"] == unfiled["count"], library
+        saved_report = Path(library["report"])
+        assert saved_report.is_relative_to(unfiled_output / ".photobridge-export")
+        assert not list(unfiled_output.glob("*.json"))
+        album, = json.loads(saved_report.read_text())["albums"]
+        assets = {asset["id"]: asset for asset in album["assets"]}
+        assert album["path"] == "未归入相簿" and album["unfiled"]
+        assert set(expected["unfiled"]) == set(assets) and not set(expected["filed"]) & set(assets)
+        for asset_id, name in zip(expected["unfiled"], ("unfiled.jpg", "unfiled.mov")):
+            resource, = assets[asset_id]["resources"]
+            data = (unfiled_output / album["path"] / resource["path"]).read_bytes()
+            proof = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+            assert resource["name"] == name and data == (fixture / name).read_bytes()
+            assert resource["source"] == resource["received"] == resource["readback"] == proof
+        repeated_library = run_export(unfiled_output, selection)
+        assert repeated_library["reused"] == unfiled["count"] and repeated_library["transferredBytes"] == 0
+        assert json.loads(awake.read_text()) is True
+        print("PASS unfiled photo and video, ordinary album exclusion and three proofs", flush=True)
+
+        cable.cut_download = True
+        interrupted = run_export(destination)
+        assert interrupted["status"] == "interrupted", interrupted
+        assert list(destination.rglob(".photobridge-partial-*"))
+        result = run_export(destination)
+        assert result["resumedBytes"] >= 256 * 1024 and result["reused"] > 0, result
+        connections = cable.connections
+        repeated = run_export(destination)
+        assert repeated["reused"] == 6 and repeated["transferredBytes"] == 0, repeated
+        assert cable.connections == connections + 1 and cable.max_active >= 2
+
+        old = test.root / "old-export"
+        shutil.copytree(destination, old, ignore=shutil.ignore_patterns(".photobridge-export", "PhotoBridge 导出报告 *"))
+        legacy = json.loads(Path(result["report"]).read_text())
+        legacy["version"] = 1
+        (old / "PhotoBridge 导出报告 20261230-000000.json").write_text(json.dumps(legacy))
+        migrated = run_export(old)
+        assert migrated["verified"] == 6 and migrated["transferredBytes"] == 0, migrated
+        migrated_again = run_export(old)
+        assert migrated_again["reused"] == 6 and migrated_again["transferredBytes"] == 0, migrated_again
+
+    assert (result["status"], result["verified"], result["files"], result["albumsDone"]) == ("complete", 6, 6, 5)
     report = json.loads(Path(result["report"]).read_text())
     assert report["transport"] == "test-mux"
     assert {a["title"]: a["id"] for a in report["albums"]} == {a["title"]: a["id"] for a in chosen}
@@ -120,17 +173,18 @@ def check_export(test, docs, udid, key):
                 data = (destination / album["path"] / resource["path"]).read_bytes()
                 proof = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
                 assert resource["source"] == resource["received"] == resource["readback"] == proof
-    assert {p.read_bytes() for p in (nested / "重名相簿").iterdir()} == {first.read_bytes(), second.read_bytes()}
-    assert {p.name for p in (nested / "重名相簿").iterdir()} == {"sample.jpg", "sample (2).jpg"}
+    assert {p.read_bytes() for p in (nested / "重名相簿").iterdir()} == {first.read_bytes(), second.read_bytes(), large.read_bytes()}
+    assert {p.name for p in (nested / "重名相簿").iterdir()} == {"sample.jpg", "sample (2).jpg", "large.png"}
     assert (nested / "跨相簿" / "sample.jpg").read_bytes() == first.read_bytes()
     assert not list(destination.rglob("不导出"))
-    print("PASS PhotoKit USB export authorization, selection, nesting, empty albums, overlapping membership and three proofs",
+    print("PASS PhotoKit USB export unfiled photo and video, album exclusion, three proofs, offset resume, and v1 reuse",
           flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--usb", action="store_true", help="use private usbmuxd test socket")
+    parser.add_argument("--export-only", action="store_true", help="run the USB export scenario in the disposable simulator")
     args = parser.parse_args()
     runtimes = json.loads(sim("list", "runtimes", "-j"))["runtimes"]
     available = [r for r in runtimes if r["name"].startswith("iOS ") and r["isAvailable"]
@@ -161,6 +215,13 @@ def main():
         docs = container / "Documents"
         assert json.loads((docs / "authorized.json").read_text()) is True
         print("PASS PhotoKit read/write authorization", flush=True)
+        if args.export_only:
+            test = Run("simulator")
+            sim("launch", udid, BUNDLE, "--test-usb")
+            key = container / "Library/Application Support/usb.key"
+            wait_for(key.exists, 20)
+            check_export(test, docs, udid, key.read_bytes())
+            return
         with transfer(args.usb, container, udid) as (test, flags):
             job_id = test.scan["job"]
             state = container / "Library/Application Support" / job_id

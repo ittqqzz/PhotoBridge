@@ -113,7 +113,7 @@ final class LinkInbox {
     private let stream: AsyncThrowingStream<(NWConnection,LinkKind), Error>
     private let continuation: AsyncThrowingStream<(NWConnection,LinkKind), Error>.Continuation
     init(secret: Data, wireless: Bool, reportWifi: @escaping @MainActor (String?) -> Void) throws {
-        let pair = AsyncThrowingStream<(NWConnection,LinkKind),Error>.makeStream(bufferingPolicy: .bufferingOldest(2))
+        let pair = AsyncThrowingStream<(NWConnection,LinkKind),Error>.makeStream(bufferingPolicy: .bufferingOldest(4))
         stream = pair.stream
         continuation = pair.continuation
         var all = [NWListener]()

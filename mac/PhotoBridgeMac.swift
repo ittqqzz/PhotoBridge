@@ -4,11 +4,13 @@ import SwiftUI
 @main
 struct PhotoBridgeMac: App {
     @StateObject private var model = Controller()
+    @StateObject private var exportWorkspace = AlbumExportWorkspace()
     var body: some Scene {
         Window("PhotoBridge", id: "main") {
             MainPanel(m: model)
+                .onAppear { model.startMonitoring() }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in model.stop() }
-                .onDisappear { model.stop() }
+                .onDisappear { if !model.phoneExportRunning { model.stop() } }
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 974, height: 602)
@@ -19,6 +21,13 @@ struct PhotoBridgeMac: App {
                     .keyboardShortcut("o").disabled(model.busy)
             }
         }
+        Window("从 iPhone 导出", id: "album-export") {
+            AlbumExportPanel(model: model, workspace: exportWorkspace)
+                .onAppear { model.startMonitoring() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in model.stop() }
+        }
+        .windowResizability(.contentMinSize)
+        .defaultSize(width: 1080, height: 720)
     }
 }
 #endif
@@ -73,15 +82,13 @@ struct MainPanel: View {
     @State private var reportFolder: URL?
     @State private var failureFolders: [URL] = []
     @State private var failureDevice = ""
-    @State private var showExport = false
-    @State private var connectAfterExport = false
+    @Environment(\.openWindow) private var openWindow
     private func showFailures(_ folders: [URL]) {
         guard let id = m.deviceID, !m.busy else { return }
         failureDevice = id
         failureFolders = folders
     }
     @State private var scope: Scope = .all
-    private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
     private var status: String {
         if let phone = m.phone { return phone.label + " · " + m.connectionHint }
         return m.connectionHint
@@ -167,6 +174,15 @@ struct MainPanel: View {
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
+            Button { openWindow(id: "album-export") } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 15)).foregroundStyle(.tint).frame(width: 18)
+                    Text("从 iPhone 导出").fixedSize(horizontal: true, vertical: false)
+                    Spacer()
+                }
+                .padding(.horizontal, 10).frame(height: 34).contentShape(Rectangle())
+            }.buttonStyle(.plain)
             Spacer()
             Divider().padding(.bottom, 10)
             devicePanel
@@ -261,9 +277,6 @@ struct MainPanel: View {
         HStack(spacing: 14) {
             Text(scope.rawValue).font(.system(size: 22, weight: .semibold))
             Spacer()
-            Button { showExport = true } label: {
-                Label("从 iPhone 导出", systemImage: "square.and.arrow.up")
-            }.disabled(m.busy)
             Button { m.clearSelected() } label: {
                 Label("清除", systemImage: "minus.circle")
             }.disabled(m.busy || m.selected.isEmpty)
@@ -429,23 +442,10 @@ struct MainPanel: View {
             }.background(Color(nsColor: .textBackgroundColor))
         }
         .frame(minWidth: 865, minHeight: 494)
-        .onReceive(timer) { _ in m.poll() }
-        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in m.expireSpeed() }
         .sheet(isPresented: Binding(get: { !failureFolders.isEmpty }, set: { if !$0 { failureFolders = [] } })) {
             FailurePanel(model: m, folders: failureFolders, device: failureDevice)
         }
         .sheet(isPresented: $m.editingKey, onDismiss: { m.closeConnection() }) { pairing }
-        .sheet(isPresented: $showExport, onDismiss: {
-            if connectAfterExport {
-                connectAfterExport = false
-                m.presentConnection()
-            }
-        }) {
-            AlbumExportPanel(model: m) {
-                connectAfterExport = true
-                showExport = false
-            }
-        }
         .sheet(isPresented: Binding(get: { reportFolder != nil }, set: { if !$0 { reportFolder = nil } })) {
             if let folder = reportFolder, let counts = m.results[folder] {
                 AlbumSummary(folder: folder, counts: counts, details: {

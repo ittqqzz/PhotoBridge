@@ -43,7 +43,7 @@ final class USBChannel {
 
     @MainActor
     static func receive(_ inbox: LinkInbox, secret: Data, share: Bool,
-                        export: ((USBChannel) async -> Void)? = nil) async throws -> Transfer {
+                        export: ((USBChannel) -> Void)? = nil) async throws -> Transfer {
         let (incoming, kind) = try await inbox.next()
         try Task.checkCancellation()
         incoming.start(queue: queue)
@@ -62,8 +62,8 @@ final class USBChannel {
             throw LinkSignal.heartbeat(kind, response.capacity)
         }
         if job == exportID {
-            if kind == .usb { await export?(channel) }
-            incoming.cancel()
+            if kind == .usb, let export { export(channel) }
+            else { incoming.cancel() }
             throw LinkSignal.exportFinished
         }
         guard job.count == 48 else { throw Failure.network }

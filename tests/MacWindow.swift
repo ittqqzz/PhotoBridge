@@ -105,6 +105,28 @@ struct TestWindow {
         precondition(exported.verified == 1 && exported.files == 1 &&
                      exported.report == extra.appendingPathComponent("report.json").path && !m.busy)
         print("PASS USB export catalog, selected album IDs, destination and report result")
+        let reportFolder = extra.appendingPathComponent(".photobridge-export/sample-device/reports")
+        try fm.createDirectory(at: reportFolder, withIntermediateDirectories: true)
+        let reportFile = reportFolder.appendingPathComponent("PhotoBridge 导出报告 20261230-130000.json")
+        try #"""
+        {
+          "started":"2026-12-30T05:00:00.123456789Z","finished":"2026-12-30T05:00:45Z","transport":"test-mux",
+          "outcome":{"total":3,"processed":2,"verified":1,"failed":1,"files":1,"bytes":12,"reused":1,"status":"interrupted"},
+          "albums":[{"id":"test","title":"旅行","folders":[{"title":"相簿"}],"count":3,"path":"相簿/旅行","assets":[
+            {"id":"success","resources":[{"name":"合照.jpg","path":"合照.jpg","source":{"size":12,"sha256":"sample"}}]},
+            {"id":"failure","error":"resource_failed","resources":[{"name":"海边.mov","error":"resource_read_failed"}]},
+            {"id":"pending","error":"incomplete","resources":[]}
+          ]}]
+        }
+        """#.write(to: reportFile, atomically: true, encoding: .utf8)
+        let document = try AlbumExportReport.read(reportFile)
+        precondition(AlbumExportReport.files(in: extra).map { $0.resolvingSymlinksInPath().path } ==
+                     [reportFile.resolvingSymlinksInPath().path])
+        precondition(document.outcome.pending == 1 && document.albums.first?.hierarchy == "相簿 / 旅行")
+        precondition(document.albums.first?.verified == 1 && document.albums.first?.failed == 1 &&
+                     document.albums.first?.pending == 1)
+        precondition(AlbumExportReport.displayDate(document.started) != document.started)
+        print("PASS export report history, readable dates, album and resource details")
         try Data().write(to: work.appendingPathComponent("cancel"))
         await m.start()
         let calls = work.appendingPathComponent("calls")

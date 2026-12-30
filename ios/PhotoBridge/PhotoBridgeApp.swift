@@ -35,6 +35,7 @@ private final class ConnectionDisplay: ObservableObject {
     @Published var state: ConnectionPhase = .waiting
     @Published var wifiWarning: String?
     @Published var speed = 0.0
+    @Published var importing = false
     private var sampling: Task<Void, Never>?
     func measure(_ meter: PayloadMeter?) {
         sampling?.cancel()
@@ -78,6 +79,7 @@ private struct ReceiverView: View {
     @AppStorage("wirelessEnabled") private var wireless = false
     @AppStorage("shareFreeSpace") private var shareSpace = false
     @State private var settings = false
+    @State private var requestingExportAccess = false
     @State private var restartWireless = false
     @State private var authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     private var accessText: String {
@@ -102,6 +104,9 @@ private struct ReceiverView: View {
     @StateObject private var pairing = PairingWindow.shared
     @State private var resetting = false
     @Environment(\.scenePhase) private var phase
+    private var keepScreenAwake: Bool {
+        running && phase == .active && (exportAccess.allowed || display.importing)
+    }
 
     private var usb: Bool {
         #if targetEnvironment(simulator)
@@ -223,22 +228,6 @@ private struct ReceiverView: View {
 
     private var footer: some View {
         VStack(spacing: 10) {
-            if usb && running && total == 0 && display.state != .exporting {
-                Button {
-                    if exportAccess.allowed {
-                        exportAccess.allowed = false
-                        message = "等待 Mac 发送"
-                    } else {
-                        Task {
-                            authorization = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-                            exportAccess.allowed = authorization == .authorized && running
-                            message = exportAccess.allowed ? "在 Mac 上打开「从 iPhone 导出」" : "请在设置中授予照片完整访问权限"
-                        }
-                    }
-                } label: {
-                    Label(exportAccess.allowed ? "关闭导出访问" : "允许导出", systemImage: "square.and.arrow.up")
-                }.buttonStyle(.bordered).frame(maxWidth: .infinity, alignment: .leading)
-            }
             if total > 0 {
                 ProgressView(value: Double(count), total: Double(total))
                 Text("\(count) / \(total)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -257,6 +246,8 @@ private struct ReceiverView: View {
                         Text("接收速度：" + String(format: "%.2f MB/s", display.speed))
                             .font(.subheadline.monospacedDigit())
                         Text("连接模式：" + (channel == .usb ? "USB" : "无线")).font(.subheadline)
+                    } else if state == .disconnected && exportAccess.allowed {
+                        Text("等待 Mac 开始或继续导出").font(.subheadline.weight(.semibold))
                     } else {
                         Text(state.title).font(.subheadline.weight(.semibold))
                     }
@@ -282,6 +273,36 @@ private struct ReceiverView: View {
         }.padding(.horizontal, 22).padding(.vertical, 14).background(.bar)
     }
 
+    private func setExportAccess(_ allowed: Bool) {
+        if !allowed {
+            exportAccess.allowed = false
+            message = "等待 Mac 发送"
+            return
+        }
+        guard running, !requestingExportAccess else { return }
+        func apply(_ status: PHAuthorizationStatus) {
+            authorization = status
+            exportAccess.allowed = status == .authorized && running
+            message = exportAccess.allowed ? "屏幕将保持亮起，请在 Mac 上开始导出" : "请在设置中授予照片完整访问权限"
+            #if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("--test-authorization") {
+                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                try? docs.appendingPathComponent("authorized.json").save(exportAccess.allowed)
+            }
+            #endif
+        }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if status != .notDetermined {
+            apply(status)
+            return
+        }
+        requestingExportAccess = true
+        Task {
+            defer { requestingExportAccess = false }
+            apply(await PHPhotoLibrary.requestAuthorization(for: .readWrite))
+        }
+    }
+
     var body: some View {
         NavigationStack {
             history
@@ -294,6 +315,7 @@ private struct ReceiverView: View {
                             Button { settings = true } label: {
                                 Label("连接设置", systemImage: "slider.horizontal.3")
                             }.disabled(total > 0 || display.state == .exporting)
+                                .accessibilityIdentifier("connectionSettings")
                         }
                     }
                     if usb && running {
@@ -312,6 +334,15 @@ private struct ReceiverView: View {
         .sheet(isPresented: $settings) {
             NavigationStack {
                 Form {
+                    Section {
+                        Toggle("允许导出", isOn: Binding(get: { exportAccess.allowed }, set: setExportAccess))
+                            .disabled(!running || requestingExportAccess || display.state == .exporting)
+                            .accessibilityIdentifier("allowAlbumExport")
+                    } header: {
+                        Text("导出到 Mac")
+                    } footer: {
+                        Text("需要照片完整访问权限。开启后，PhotoBridge 在前台时保持屏幕亮起。")
+                    }
                     Section {
                         Label(display.state.title, systemImage: display.state.kind?.symbol ?? "desktopcomputer")
                         Toggle("允许无线连接", isOn: $wireless)
@@ -378,11 +409,25 @@ private struct ReceiverView: View {
                 Button("关闭") { showPairing = false }
             }.presentationDetents([.medium])
         }
+        .onChange(of: keepScreenAwake, initial: true) { _, awake in
+            UIApplication.shared.isIdleTimerDisabled = awake
+            #if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("--test-export") {
+                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                try? docs.appendingPathComponent("screen-awake.json").save(UIApplication.shared.isIdleTimerDisabled)
+            }
+            #endif
+        }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: phase) { _, phase in
             if phase == .active { authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite) }
             if phase == .background {
+                if exportAccess.allowed {
+                    count = 0
+                    total = 0
+                    message = "在连接设置中重新开启「允许导出」，再在 Mac 继续。"
+                }
                 exportAccess.allowed = false
-                if display.state == .exporting { count = 0; total = 0 }
             }
             if phase != .active { pairing.close(); showPairing = false; display.set(.waiting) }
         }
@@ -397,15 +442,6 @@ private struct ReceiverView: View {
         }
         .task(id: [running && phase == .active, useWireless, shareSpace, restartWireless]) {
             guard running && phase == .active else { return }
-            #if DEBUG && targetEnvironment(simulator)
-            if ProcessInfo.processInfo.arguments.contains("--test-authorization") {
-                let auth = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                try? docs.appendingPathComponent("authorized.json").save(auth == .authorized)
-                message = auth == .authorized ? "测试图库已授权" : "未获得完整授权"
-                return
-            }
-            #endif
             #if DEBUG && targetEnvironment(simulator)
             if ProcessInfo.processInfo.arguments.contains("--test-export") {
                 do { try await AlbumExportAccess.seedFixture(); exportAccess.allowed = true }
@@ -478,7 +514,7 @@ private final class Worker {
             #endif
         }
         var inbox: LinkInbox?
-        defer { inbox?.close() }
+        defer { inbox?.close(); exportAccess.cancel() }
         var lastCommand: String?
         var wired: Transfer?
         var connectionInterrupted = false
@@ -498,12 +534,13 @@ private final class Worker {
                         }
                         guard let inbox else { throw Failure.network }
                         transfer = try await USBChannel.receive(inbox, secret: key, share: share) { channel in
-                            await exportAccess.serve(channel, measure: { meter in
+                            exportAccess.start(channel, measure: { meter in
                                 if meter != nil { display.set(.exporting) }
                                 else { display.set(.connected(.usb)) }
                                 display.measure(meter)
                             }, update: update)
                         }
+                        if exportAccess.transferring { continue }
                         connectionInterrupted = false
                         if let link = transfer.link { display.set(.receiving(link)) }
                         wired = transfer
@@ -546,8 +583,8 @@ private final class Worker {
                     }
                     #endif
                     checkpoint("running import")
-                    UIApplication.shared.isIdleTimerDisabled = true
-                    defer { UIApplication.shared.isIdleTimerDisabled = false }
+                    display.importing = true
+                    defer { display.importing = false }
                     display.measure(transfer.meter)
                     defer { display.measure(nil) }
                     let row = try await importer.run(command) { n, all in update("正在接收：" + title, n, all) }
@@ -572,9 +609,10 @@ private final class Worker {
             } catch LinkSignal.exportFinished {
                 connectionInterrupted = false
                 if Task.isCancelled { return }
-                display.set(.connected(.usb))
+                if !exportAccess.transferring { display.set(.connected(.usb)) }
                 continue
             } catch LinkSignal.heartbeat(let kind, let capacity) {
+                if exportAccess.transferring { continue }
                 display.set(.connected(kind))
                 if connectionInterrupted {
                     update("等待 Mac 发送", 0, 0)

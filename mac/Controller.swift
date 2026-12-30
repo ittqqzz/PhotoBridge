@@ -155,6 +155,8 @@ final class Controller: ObservableObject {
     var canUndoRemoval: Bool { lastRemoval != nil && !busy }
 
     private var worker: Process?
+    private var monitoring: Task<Void, Never>?
+    private(set) var phoneExportRunning = false
     private var stopping = false
     private var started = Date()
     private let tool: URL
@@ -320,6 +322,20 @@ final class Controller: ObservableObject {
 
     private func mappedCables(_ devices: [Phone]) -> [Phone] {
         devices.map { d in aliases[d.device].map { Phone(device: $0, cable: d.device) } ?? d }
+    }
+
+    func startMonitoring() {
+        guard monitoring == nil else { return }
+        monitoring = Task { [weak self] in
+            var seconds = 0
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self else { return }
+                expireSpeed()
+                seconds += 1
+                if seconds.isMultiple(of: 3) { poll() }
+            }
+        }
     }
 
     func poll() {
@@ -560,12 +576,12 @@ final class Controller: ObservableObject {
     var ready: Bool { saved && !editingKey && !busy && connection != nil && phone != nil && !queue.isEmpty }
 
     func stop() {
-        guard busy else { return }
+        guard busy, !stopping else { return }
         stopping = true
         if let worker, worker.isRunning { worker.terminate() }
     }
 
-    var canBrowseExportAlbums: Bool { !busy && saved && phone?.transport == "usb" }
+    var canBrowseExportAlbums: Bool { !busy && !editingKey && saved && phone?.transport == "usb" }
 
     func exportCommand<T: Decodable>(_ type: T.Type, for target: Phone,
                                       selection: Set<String>? = nil, destination: URL? = nil) async throws -> T {
@@ -579,6 +595,7 @@ final class Controller: ObservableObject {
         p.standardError = errors
         if input != nil { p.standardInput = stdin }
         busy = true
+        phoneExportRunning = true
         stopping = false
         worker = p
         connectionEpoch += 1
@@ -586,6 +603,7 @@ final class Controller: ObservableObject {
         defer {
             worker = nil
             busy = false
+            phoneExportRunning = false
             albumExportProgress = nil
         }
         try p.run()
@@ -615,7 +633,7 @@ final class Controller: ObservableObject {
         if p.terminationStatus == 0 { return try JSONDecoder().decode(type, from: data) }
         if stopping { throw CancellationError() }
         if p.terminationStatus == 13 { throw DeviceError.pairing }
-        let message = p.terminationStatus == 14 ? "请将 iPhone 端更新到支持导出的 PhotoBridge。" :
+        let message = p.terminationStatus == 14 ? "请将 iPhone 端 PhotoBridge 更新到 0.9.2 或以上版本。" :
             (log.components(separatedBy: "photobridge: ").last ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         throw NSError(domain: "PhotoBridgeExport", code: Int(p.terminationStatus),
                       userInfo: [NSLocalizedDescriptionKey: message.isEmpty ? "无法连接 iPhone，请检查 USB 连接。" : message])

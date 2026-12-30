@@ -23,20 +23,26 @@ def exact(stream, count):
 
 
 class Cable:
-    def __init__(self, test, port):
+    def __init__(self, test, port, parallel=False):
         self.test = test
         self.path = test.root / "usb.test-mux"
         self.port = port
         self.stop = threading.Event()
         self.error = None
         self.cut = False
+        self.cut_download = False
+        self.parallel = parallel
+        self.handlers = []
+        self.lock = threading.Lock()
+        self.active = 0
+        self.max_active = 0
         self.connections = 0
         self.connected = True
         self.device_id = 71
         self.serial = "simulated-device"
         self.listener = socket.socket(socket.AF_UNIX)
         self.listener.bind(str(self.path))
-        self.listener.listen(2)
+        self.listener.listen(8 if parallel else 2)
         self.listener.settimeout(0.25)
         self.thread = threading.Thread(target=self.serve, daemon=True)
 
@@ -44,13 +50,26 @@ class Cable:
         while not self.stop.is_set():
             try:
                 stream, _ = self.listener.accept()
-                with stream:
-                    self.call(stream)
+                if self.parallel:
+                    handler = threading.Thread(target=self.handle, args=(stream,), daemon=True)
+                    self.handlers.append(handler)
+                    handler.start()
+                else:
+                    self.handle(stream)
             except (socket.timeout, EOFError, ConnectionError):
                 pass
             except Exception as error:
                 self.error = error
                 return
+
+    def handle(self, stream):
+        try:
+            with stream:
+                self.call(stream)
+        except (socket.timeout, EOFError, ConnectionError):
+            pass
+        except Exception as error:
+            self.error = error
 
     def call(self, stream):
         stream.settimeout(5)
@@ -82,27 +101,47 @@ class Cable:
         except OSError:
             reply({"MessageType": "Result", "Number": 3})
             return
-        with app:
-            reply({"MessageType": "Result", "Number": 0})
-            self.connections += 1
-            total = 0
-            app.settimeout(30)
-            stream.settimeout(30)
-            while not self.stop.is_set():
-                readable, _, _ = select.select([stream, app], [], [], 0.2)
-                for source in readable:
-                    chunk = source.recv(65536)
-                    if not chunk:
+        with self.lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            with app:
+                self.forward(stream, app, reply)
+        finally:
+            with self.lock:
+                self.active -= 1
+
+    def forward(self, stream, app, reply):
+        reply({"MessageType": "Result", "Number": 0})
+        self.connections += 1
+        total = 0
+        downloaded = 0
+        app.settimeout(30)
+        stream.settimeout(30)
+        while not self.stop.is_set():
+            readable, _, _ = select.select([stream, app], [], [], 0.2)
+            for source in readable:
+                chunk = source.recv(65536)
+                if not chunk:
+                    return
+                if source is stream:
+                    total += len(chunk)
+                    if self.cut and total >= 360000:
+                        app.sendall(chunk[:len(chunk) - (total - 360000)])
+                        self.cut = False
+                        self.connected = False
                         return
-                    if source is stream:
-                        total += len(chunk)
-                        if self.cut and total >= 360000:
-                            app.sendall(chunk[:len(chunk) - (total - 360000)])
-                            self.cut = False
-                            self.connected = False
-                            return
-                    dest = app if source is stream else stream
-                    dest.sendall(chunk)
+                else:
+                    downloaded += len(chunk)
+                    with self.lock:
+                        cut_now = self.cut_download and downloaded >= 500000
+                        if cut_now:
+                            self.cut_download = False
+                    if cut_now:
+                        stream.sendall(chunk[:len(chunk) - (downloaded - 500000)])
+                        return
+                dest = app if source is stream else stream
+                dest.sendall(chunk)
 
     def __enter__(self):
         self.thread.start()
@@ -112,6 +151,8 @@ class Cable:
         self.test.stop()
         self.stop.set()
         self.thread.join(5)
+        for handler in self.handlers:
+            handler.join(5)
         self.listener.close()
         self.path.unlink(missing_ok=True)
         if self.error:

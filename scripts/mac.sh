@@ -17,9 +17,9 @@ cat >"$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>PhotoBridge</string>
 <key>CFBundleExecutable</key><string>PhotoBridge</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.9.1</string>
+<key>CFBundleShortVersionString</key><string>0.9.5</string>
 <key>CFBundleIconFile</key><string>PhotoBridgeUnified.icns</string>
-<key>CFBundleVersion</key><string>10</string>
+<key>CFBundleVersion</key><string>14</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSDesktopFolderUsageDescription</key><string>用于读取你选中的同步文件夹，或将 iPhone 相簿写入你选中的导出文件夹。</string>
 <key>NSLocalNetworkUsageDescription</key><string>发现已配对的 iPhone，通过同一局域网传输并核验原图。</string>

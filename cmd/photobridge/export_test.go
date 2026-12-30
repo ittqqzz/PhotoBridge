@@ -17,77 +17,117 @@ import (
 	"testing"
 )
 
-func TestAlbumExportKeepsVerifiedResourcesWhenInterrupted(t *testing.T) {
-	path, err := filepath.EvalSymlinks(t.TempDir())
+func TestAlbumExportResumesBytesAndSkipsVerifiedResource(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir, err := os.Open(path)
+	state, err := directoryExportState(root, "synthetic-phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	album := exportedAlbum{exportAlbum: exportAlbum{exportFolder: exportFolder{ID: "album", Title: "资料/照片"}}}
+	bound, err := state.bindAlbum(&album, exportedAlbum{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.Open(bound.dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer dir.Close()
-	mac, phone := net.Pipe()
-	defer mac.Close()
-	defer phone.Close()
-	block, err := aes.NewCipher(make([]byte, 16))
-	if err != nil {
-		t.Fatal(err)
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		t.Fatal(err)
-	}
-	channel := &wire{conn: mac, aead: aead}
 	original := bytes.Repeat([]byte("synthetic photo bytes"), 30_000)
 	clip := []byte("synthetic paired video bytes")
-	result := make(chan error, 1)
-	go func() {
-		defer phone.Close()
-		result <- simulateExportInterruption(phone, aead, original, clip)
-	}()
-	report := exportReport{Outcome: exportOutcome{exportProgress: exportProgress{Total: 3}}, Albums: []exportedAlbum{{
-		exportAlbum: exportAlbum{exportFolder: exportFolder{ID: "album", Title: "资料/照片"}, Count: 3},
-	}}}
-	err = receiveExport(context.Background(), channel, dir, &report, false)
-	if err != errExportLink {
-		t.Fatalf("expected interruption, got %v", err)
+	member := exportMember{ID: "live-photo", Revision: "revision-one"}
+
+	for _, interrupted := range []bool{true, false} {
+		mac, phone := net.Pipe()
+		block, err := aes.NewCipher(make([]byte, 16))
+		if err != nil {
+			t.Fatal(err)
+		}
+		aead, err := cipher.NewGCM(block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		channel := &wire{conn: mac, aead: aead}
+		result := make(chan error, 1)
+		go func() {
+			defer phone.Close()
+			result <- simulateExportInterruption(phone, aead, original, clip, interrupted)
+		}()
+		meter := &exportMeter{}
+		entry, err := exportOneAsset(context.Background(), channel, bound, dir, member, 2, meter)
+		mac.Close()
+		if peerErr := <-result; peerErr != nil {
+			t.Fatal(peerErr)
+		}
+		if interrupted {
+			if err != errExportLink || entry.Error != "incomplete" || meter.value.Files != 1 {
+				t.Fatal(entry, err)
+			}
+			continue
+		}
+		if err != nil || !entry.valid(bound.dir) || meter.value.ResumedBytes != packetSize {
+			t.Fatal(entry, meter.value, err)
+		}
+		for i, wanted := range [][]byte{clip, original} {
+			resource := entry.Resources[i]
+			if *resource.Source != exportTestDigest(wanted) {
+				t.Fatal("wrong source proof")
+			}
+			data, err := os.ReadFile(filepath.Join(bound.dir, resource.Path))
+			if err != nil || !bytes.Equal(data, wanted) {
+				t.Fatal("published file mismatch", err)
+			}
+		}
 	}
-	if err := <-result; err != nil {
+
+	reopened, err := directoryExportState(root, "synthetic-phone")
+	if err != nil {
 		t.Fatal(err)
 	}
-	out := report.Outcome
-	if out.Processed != 2 || out.Verified != 1 || out.Failed != 1 || out.Files != 2 ||
-		out.Bytes != int64(len(original)+len(clip)) {
-		t.Fatalf("unexpected progress: %+v", out)
+	album.Count = 1
+	album.Members = []exportMember{member}
+	report := exportReport{Outcome: exportOutcome{exportProgress: exportProgress{Total: 1, AlbumsTotal: 1}}, Albums: []exportedAlbum{album}}
+	connect := func(context.Context) (*wire, func(), error) {
+		t.Fatal("opened a transfer connection for a complete album")
+		return nil, nil, errExportLink
 	}
-	album := report.Albums[0]
-	if album.Path != "资料_照片" || len(album.Assets) != 3 || album.Assets[2].Error != "incomplete" {
-		t.Fatalf("unexpected album: %+v", album)
+	if err := runExportQueue(context.Background(), connect, reopened, &report, false); err != nil {
+		t.Fatal(err)
 	}
-	for i, data := range [][]byte{original, clip} {
-		resource := album.Assets[0].Resources[i]
-		want := exportTestDigest(data)
-		if *resource.Source != want || *resource.Received != want || *resource.Readback != want {
-			t.Fatalf("unexpected proof: %+v", resource)
-		}
-		read, err := os.ReadFile(filepath.Join(path, album.Path, resource.Path))
-		if err != nil || !bytes.Equal(read, data) {
-			t.Fatal("published file mismatch", err)
-		}
+	if report.Outcome.Reused != 1 || report.Outcome.AlbumsDone != 1 || report.Albums[0].Path != album.Path {
+		t.Fatal(report.Outcome, report.Albums[0].Path)
 	}
-	if failed := album.Assets[1].Resources[0]; failed.Error != "transfer_mismatch" || failed.Path != "" {
-		t.Fatalf("mismatched resource was accepted: %+v", failed)
-	}
-	files, err := os.ReadDir(filepath.Join(path, album.Path))
+	files, err := os.ReadDir(bound.dir)
 	if err != nil || len(files) != 2 {
-		t.Fatal("unverified or temporary files remain", files, err)
+		t.Fatal("unverified, duplicate or temporary files remain", files, err)
 	}
-	if _, err := writeExportReport(dir, "report.json", report); err != nil {
+	output, err := os.Open(root)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if next, err := writeExportReport(dir, "report.json", report); err != nil || filepath.Base(next) != "report (2).json" {
+	defer output.Close()
+	if _, err := writeExportReport(output, "report.json", report); err != nil {
+		t.Fatal(err)
+	}
+	if next, err := writeExportReport(output, "report.json", report); err != nil || filepath.Base(next) != "report (2).json" {
 		t.Fatal("report collision", next, err)
+	}
+	edited := filepath.Join(bound.dir, report.Albums[0].Assets[0].Resources[0].Path)
+	if err := os.WriteFile(edited, []byte("local edit"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	report = exportReport{Outcome: exportOutcome{exportProgress: exportProgress{Total: 1, AlbumsTotal: 1}}, Albums: []exportedAlbum{album}}
+	if err := runExportQueue(context.Background(), func(context.Context) (*wire, func(), error) {
+		return nil, nil, errExportLink
+	}, reopened, &report, false); err != errExportLink || report.Outcome.Reused != 0 {
+		t.Fatal("modified output was skipped", report.Outcome, err)
+	}
+	raw, err := os.ReadFile(edited)
+	if err != nil || string(raw) != "local edit" {
+		t.Fatal("modified output was changed", err)
 	}
 }
 
@@ -95,7 +135,7 @@ func exportTestDigest(data []byte) digest {
 	return digest{fmt.Sprintf("%x", sha256.Sum256(data)), int64(len(data))}
 }
 
-func simulateExportInterruption(conn net.Conn, aead cipher.AEAD, original, clip []byte) error {
+func simulateExportInterruption(conn net.Conn, aead cipher.AEAD, original, clip []byte, interrupted bool) error {
 	var sent, received uint64
 	expect := func(want string) error {
 		var size uint32
@@ -124,49 +164,38 @@ func simulateExportInterruption(conn net.Conn, aead cipher.AEAD, original, clip 
 		data, _ := json.Marshal(v)
 		return send(data)
 	}
-	resource := func(name string, data, actual []byte, complete bool) error {
+	resource := func(name string, data []byte, offset int, complete bool) error {
 		source := exportTestDigest(data)
 		if err := sendJSON(exportResource{Name: name, Type: 1, Source: &source}); err != nil {
 			return err
 		}
-		for len(actual) > 0 {
-			n := min(len(actual), packetSize)
-			if err := send(actual[:n]); err != nil {
+		if err := expect(fmt.Sprint(offset)); err != nil {
+			return err
+		}
+		if offset < 0 {
+			return nil
+		}
+		data = data[offset:]
+		if !complete {
+			return send(data[:packetSize])
+		}
+		for len(data) > 0 {
+			n := min(len(data), packetSize)
+			if err := send(data[:n]); err != nil {
 				return err
 			}
-			actual = actual[n:]
+			data = data[n:]
 		}
-		if complete {
-			return send(nil)
+		return send(nil)
+	}
+	if interrupted {
+		if err := resource("image.mov", clip, 0, true); err != nil {
+			return err
 		}
-		return nil
+		return resource("image.jpg", original, 0, false)
 	}
-	if err := expect("start"); err != nil {
+	if err := resource("image.mov", clip, -1, true); err != nil {
 		return err
 	}
-	if err := sendJSON(exportAsset{ID: "live-photo", Resources: 2}); err != nil {
-		return err
-	}
-	if err := resource("image.jpg", original, original, true); err != nil {
-		return err
-	}
-	if err := resource("image.mov", clip, clip, true); err != nil {
-		return err
-	}
-	if err := expect("ok"); err != nil {
-		return err
-	}
-	if err := sendJSON(exportAsset{ID: "mismatch", Resources: 1}); err != nil {
-		return err
-	}
-	if err := resource("image.jpg", []byte("one"), []byte("two"), true); err != nil {
-		return err
-	}
-	if err := expect("failed"); err != nil {
-		return err
-	}
-	if err := sendJSON(exportAsset{ID: "cut", Resources: 1}); err != nil {
-		return err
-	}
-	return resource("image.jpg", original, original[:64], false)
+	return resource("image.jpg", original, packetSize, true)
 }

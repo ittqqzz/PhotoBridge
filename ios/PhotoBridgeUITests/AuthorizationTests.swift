@@ -7,32 +7,41 @@ final class AuthorizationTests: XCTestCase {
         let device = ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"] ?? ""
         try XCTSkipUnless(device.hasPrefix("PhotoBridge-"), "Only for a disposable PhotoBridge simulator")
         let app = XCUIApplication()
-        app.launchArguments = ["--test-authorization"]
+        app.launchArguments = ["--test-usb", "--test-wifi", "--test-authorization"]
         app.launch()
+        XCTAssertFalse(app.buttons["允许导出"].exists)
+        let settings = app.buttons["connectionSettings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 8))
+        settings.tap()
+        let export = app.switches["allowAlbumExport"]
+        XCTAssertTrue(export.waitForExistence(timeout: 8))
+        XCTAssertEqual(export.value as? String, "0")
+        let switchControl = export.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.5))
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let label = NSPredicate(format: "label BEGINSWITH %@ OR label BEGINSWITH[c] %@ OR label BEGINSWITH %@", "允许完全访问", "Allow Full Access", "允许访问所有照片")
-        let allow = springboard.buttons.matching(label).firstMatch
-        let inApp = app.buttons.matching(label).firstMatch
-        let granted = app.descendants(matching: .any).matching(
-            NSPredicate(format: "label CONTAINS %@", "测试图库已授权")
-        ).firstMatch
-        for _ in 0..<5 {
-            if granted.waitForExistence(timeout: 2) { break }
-            // SpringBoard may expose the button during the opening animation
-            // and ignore the first tap. Recheck the grant after each tap.
-            if allow.waitForExistence(timeout: 3), allow.isHittable {
+        let fullAccess = NSPredicate(format: "label BEGINSWITH %@ OR label BEGINSWITH[c] %@ OR label BEGINSWITH %@",
+                                     "允许完全访问", "Allow Full Access", "允许访问所有照片")
+        let allow = springboard.buttons.matching(fullAccess).firstMatch
+        let inApp = app.buttons.matching(fullAccess).firstMatch
+        switchControl.tap()
+        for _ in 0..<6 {
+            if allow.waitForExistence(timeout: 2), allow.isHittable {
                 allow.tap()
-            } else if inApp.exists, inApp.isHittable {
-                inApp.tap()
+                continue
             }
+            if inApp.exists, inApp.isHittable {
+                inApp.tap()
+                continue
+            }
+            if export.value as? String == "1" { break }
         }
-        if !granted.waitForExistence(timeout: 15) {
+        guard export.value as? String == "1" else {
             add(XCTAttachment(screenshot: XCUIScreen.main.screenshot()))
-            XCTFail("未能授权测试图库")
+            XCTFail("未能通过连接设置开启导出和照片完整访问")
+            return
         }
-        app.terminate()
-        app.launchArguments = ["--test-usb", "--test-wifi"]
-        app.launch()
+        switchControl.tap()
+        XCTAssertEqual(export.value as? String, "0")
+        app.buttons["完成"].tap()
         let pause = app.buttons["暂停"]
         XCTAssertTrue(pause.waitForExistence(timeout: 12))
         pause.tap()
