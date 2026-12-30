@@ -1,5 +1,7 @@
 import Foundation
 import Photos
+import UniformTypeIdentifiers
+import ImageIO
 
 final class PhotoLibrary: Library {
     #if targetEnvironment(simulator)
@@ -65,14 +67,34 @@ final class PhotoLibrary: Library {
         guard let target = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [album], options: nil).firstObject,
               target.localizedTitle == item.route.first?.title, target.assetCollectionSubtype == .albumRegular,
               target.canPerform(.addContent) else { throw Failure.album_conflict }
+        // Keep file-backed imports. Data-based creation can rewrite JPEGs.
+        // Give Photos a correctly suffixed hard link while keeping both the
+        // resumable staging path and the original display name unchanged.
+        let source = try ImageFormats.source(file)
+        guard let type = CGImageSourceGetType(source) as String? else { throw Failure.bad_image }
+        var resource = file
+        if let ext = UTType(type)?.preferredFilenameExtension,
+           ext != file.pathExtension, ext.allSatisfy({ $0.isLetter || $0.isNumber }) {
+            let alias = file.appendingPathExtension("import").appendingPathExtension(ext)
+            if FileManager.default.fileExists(atPath: alias.path) { try FileManager.default.removeItem(at: alias) }
+            try FileManager.default.linkItem(at: file, to: alias)
+            resource = alias
+        }
+        defer { if resource != file { try? FileManager.default.removeItem(at: resource) } }
+        let original = resource
         do {
             try PHPhotoLibrary.shared().performChangesAndWait {
                 guard let add = PHAssetCollectionChangeRequest(for: target) else { return }
                 let options = PHAssetResourceCreationOptions()
                 options.originalFilename = item.name
+                if #available(iOS 26, *), let contentType = UTType(type) {
+                    options.contentType = contentType
+                } else {
+                    options.uniformTypeIdentifier = type
+                }
                 options.shouldMoveFile = false
                 let create = PHAssetCreationRequest.forAsset()
-                create.addResource(with: .photo, fileURL: file, options: options)
+                create.addResource(with: .photo, fileURL: original, options: options)
                 if let placeholder = create.placeholderForCreatedAsset {
                     record(placeholder.localIdentifier)
                     add.addAssets([placeholder] as NSArray)
@@ -81,7 +103,11 @@ final class PhotoLibrary: Library {
         } catch {
             // performChangesAndWait failed atomically. Only a definite
             // file-exists result permits a second transaction.
-            var cause: NSError? = error as NSError
+            let failure = error as NSError
+            if failure.domain == PHPhotosErrorDomain && failure.code == PHPhotosError.Code.invalidResource.rawValue {
+                throw Failure.photo_rejected
+            }
+            var cause: NSError? = failure
             for _ in 0..<6 {
                 guard let reason = cause else { break }
                 if (reason.domain == NSCocoaErrorDomain && reason.code == NSFileWriteFileExistsError)

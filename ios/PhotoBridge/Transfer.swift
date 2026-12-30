@@ -4,7 +4,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 enum Failure: String, Error {
-    case name_conflict, album_conflict, history_changed, network, source_changed, stage_mismatch, bad_image, no_space, library_error
+    case photo_rejected, unsupported_format, name_conflict, album_conflict, history_changed, network, source_changed, stage_mismatch, bad_image, no_space, library_error
     case readback_mismatch, membership, filename, unresolved, storage
 }
 
@@ -38,16 +38,29 @@ final class DigestStream {
     }
 }
 
+enum ImageFormats {
+    // ImageIO advertises installed codecs, including camera-specific RAW
+    // types. The Photos transaction and exact readback remain authoritative.
+    static let supported = Set((CGImageSourceCopyTypeIdentifiers() as? [String] ?? [])
+        .filter { !$0.isEmpty && $0 != "com.adobe.pdf" })
+    static let advertised = supported.sorted()
+    static func source(_ url: URL) throws -> CGImageSource {
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard let image = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(image) as String? else { throw Failure.bad_image }
+        guard supported.contains(type) else { throw Failure.unsupported_format }
+        return image
+    }
+}
+
 struct Metadata: Codable {
     let date: Bool
     let gps: Bool
     let orientation: Bool
 
     static func inspect(_ url: URL) throws -> Metadata {
-        guard let image = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let type = CGImageSourceGetType(image) as String?,
-              [UTType.jpeg.identifier, UTType.png.identifier].contains(type),
-              CGImageSourceGetCount(image) == 1,
+        let image = try ImageFormats.source(url)
+        guard CGImageSourceGetCount(image) > 0,
               let info = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
               CGImageSourceGetStatus(image) == .statusComplete else { throw Failure.bad_image }
         let exif = info[kCGImagePropertyExifDictionary] as? [CFString: Any]
@@ -62,6 +75,12 @@ struct Node: Decodable, Equatable {
     let title: String
 }
 struct Item: Decodable {
+    var stagingName: String {
+        let ext = (name as NSString).pathExtension.lowercased()
+        // Keep the legacy staging names so an old verified download can
+        // be retried without sending it twice. Never derive paths from raw input.
+        return id + "." + (["jpg","jpeg","png"].contains(ext) ? ext : "image")
+    }
     let id: String
     let name: String
     let route: [Node]
@@ -90,6 +109,8 @@ struct Receipt: Codable {
     var reused: Bool?
 }
 struct Command: Decodable {
+    let only: Set<String>?
+    func includes(_ id: String) -> Bool { action != "retry-selected" || only?.contains(id) == true }
     let id: String
     let action: String
 }
@@ -112,6 +133,7 @@ final class Transfer {
     private let session: URLSession?
     private let usb: USBChannel?
     var link: LinkKind? { usb?.link }
+    var meter: PayloadMeter? { usb?.meter }
     var ended: Bool { usb?.ended == true }
 
     init(usb: USBChannel, job: String) {
@@ -164,7 +186,7 @@ final class Transfer {
                   safe(item.id) && item.route == [value.album]
                     && !item.name.contains("/") && !item.name.isEmpty
                     && item.source != nil && item.issue == nil
-                    && ["jpg", "jpeg", "png"].contains((item.name as NSString).pathExtension.lowercased())
+                    && item.name != "." && item.name != ".." && !item.name.contains("\0")
               }) else { throw Failure.unresolved }
         return value
     }

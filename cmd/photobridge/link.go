@@ -19,15 +19,16 @@ const wifiPort = 29844
 var errPhotoAccess = errors.New("请在 iPhone 设置中为 PhotoBridge 开启照片完整访问权限，再开始同步")
 var errSpace = errors.New("iPhone 存储空间不足或无法核实，请减少待同步的图片或清理手机存储空间后重试")
 var errLink = errors.New("未能连接目标设备，请在 iPhone 打开 PhotoBridge 并检查连接")
-var errVersion = errors.New("请将 iPhone 端 PhotoBridge 升级到 0.8 再连接")
+var errVersion = errors.New("请将 iPhone 端 PhotoBridge 升级到 0.9 再连接")
 
 type deviceInfo struct {
-	ModelRevision int    `json:"modelRevision,omitempty"`
-	Model         string `json:"model"`
-	System        string `json:"system"`
-	Available     *int64 `json:"available,omitempty"`
-	Transport     string `json:"transport"`
-	Capacity      string `json:"capacity"`
+	Formats       []string `json:"formats,omitempty"`
+	ModelRevision int      `json:"modelRevision,omitempty"`
+	Model         string   `json:"model"`
+	System        string   `json:"system"`
+	Available     *int64   `json:"available,omitempty"`
+	Transport     string   `json:"transport"`
+	Capacity      string   `json:"capacity"`
 }
 
 // A phone first paired without a cable has no USB fingerprint yet.
@@ -95,7 +96,7 @@ func probeSession(conn net.Conn, key []byte, transport string, required int64) (
 	if err = w.send(query); err != nil {
 		return info, err
 	}
-	answer, err := w.receive(2048)
+	answer, err := w.receive(32 << 10)
 	if err != nil {
 		return info, err
 	}
@@ -177,6 +178,7 @@ func runWifi(dir string, j *job, opts usbOptions) error {
 		return err
 	}
 	s := newServer(dir, j)
+	s.live = opts.progress
 	if err = s.restoreLinks(); err != nil {
 		return err
 	}

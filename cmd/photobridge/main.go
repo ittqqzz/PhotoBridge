@@ -44,6 +44,8 @@ func runWithDialog(args []string, dialog folderDialog) error {
 		return errors.New("use probe, wifi, samples, sync, scan, refresh, plan, enroll, pair, usb-devices, usb, serve, status, report, resume or retry")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	formats := f.String("formats", "", "image source UTIs of the paired receiver")
+	failed := f.String("failed", "", "only retry failed item ID or all")
 	dir := f.String("job", "", "job directory")
 	source := f.String("source", "", "scan only this folder's first level (omit to choose in macOS)")
 	parent := f.String("album-parent", "", "require source to be a real direct child of this folder")
@@ -53,6 +55,7 @@ func runWithDialog(args []string, dialog folderDialog) error {
 	}
 	mode := f.String("mode", defaultMode, "offline, simulator or usb")
 	var usb usbOptions
+	f.BoolVar(&usb.progress, "progress", false, "stream live telemetry to stderr")
 	required := f.Int64("required", 0, "requested bytes to check on receiver")
 	f.StringVar(&usb.wifi, "wifi", "", "local PhotoBridge receiver IPv4 address")
 	f.BoolVar(&usb.testWifi, "test-wifi", false, "only for an isolated loopback receiver")
@@ -124,6 +127,8 @@ func runWithDialog(args []string, dialog folderDialog) error {
 		return errors.New("旧版多层任务仅供查看，已停止同步。请先核对历史报告，避免重复导入")
 	}
 	switch args[0] {
+	case "prepare":
+		return prepare(*dir, *source, *formats, *failed, dialog)
 	case "scan", "plan", "status", "report":
 		result, err := summarize(*dir, j, args[0] == "report", *paths && (args[0] == "plan" || args[0] == "report"))
 		if err != nil {
@@ -137,7 +142,7 @@ func runWithDialog(args []string, dialog folderDialog) error {
 	case "sync", "usb":
 		return runUSB(*dir, j, usb)
 	case "resume", "retry":
-		c := command{randomID(), args[0]}
+		c := command{ID: randomID(), Action: args[0]}
 		if err := save(filepath.Join(*dir, "command.json"), c); err != nil {
 			return err
 		}

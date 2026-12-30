@@ -20,8 +20,9 @@ import (
 )
 
 type command struct {
-	ID     string `json:"id"`
-	Action string `json:"action"`
+	Only   []string `json:"only,omitempty"`
+	ID     string   `json:"id"`
+	Action string   `json:"action"`
 }
 type pairing struct {
 	Port  int    `json:"port"`
@@ -29,6 +30,7 @@ type pairing struct {
 	Job   string `json:"job"`
 }
 type server struct {
+	live  bool
 	j     *job
 	dir   string
 	token string
@@ -62,7 +64,7 @@ func (s *server) command() (command, error) {
 	var c command
 	err := read(filepath.Join(s.dir, "command.json"), &c)
 	if errors.Is(err, os.ErrNotExist) {
-		return command{s.j.Manifest.Job, "resume"}, nil
+		return command{ID: s.j.Manifest.Job, Action: "resume"}, nil
 	}
 	return c, err
 }
@@ -77,6 +79,17 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	// Also constrain requests at the sender. A selective retry cannot read
+	// any other file or rewrite its receipt, even on reconnect.
+	for _, prefix := range []string{"/v1/files/", "/v1/receipts/", "/v1/name-conflict/"} {
+		if id, found := strings.CutPrefix(r.URL.Path, prefix); found {
+			c, err := s.command()
+			if err != nil || !c.includes(id) || s.byID[id].Issue != "" {
+				w.WriteHeader(403)
+				return
+			}
+		}
+	}
 	switch {
 	case r.Method == "POST" && r.URL.Path == "/v1/bind":
 		s.bind(w, r.Header.Get("X-Receiver"))
@@ -86,14 +99,25 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer s.mu.Unlock()
 		// Once offered, preserve these item IDs through refresh, including
 		// ambiguous commits and disconnects before a receipt reaches us.
-		if len(s.j.Unsent) != 0 {
+		cmd, err := s.command()
+		if err != nil {
+			w.WriteHeader(500)
+			return
+		}
+		remaining := make(map[string]bool)
+		for id := range s.j.Unsent {
+			if !cmd.includes(id) || s.byID[id].Issue != "" {
+				remaining[id] = true
+			}
+		}
+		if len(remaining) != len(s.j.Unsent) {
 			offered := *s.j
-			offered.Unsent = nil
+			offered.Unsent = remaining
 			if save(filepath.Join(s.dir, "manifest.json"), &offered) != nil {
 				w.WriteHeader(500)
 				return
 			}
-			s.j.Unsent = nil
+			s.j.Unsent = remaining
 		}
 		plan := s.j.Manifest
 		plan.Items = make([]item, 0, len(s.j.Manifest.Items))

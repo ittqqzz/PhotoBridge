@@ -10,9 +10,11 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -113,22 +115,25 @@ func (w *wire) receive(limit uint32) ([]byte, error) {
 
 var errHistoryChanged = errors.New("原相簿或照片已变更。请勾选对应文件夹，点「重置任务」后重新同步。")
 var errAlbumConflict = errors.New("无法安全选择相簿，请检查同名、只读或已变更的相簿")
-var errUpgrade = errors.New("请先更新 iPhone 端 PhotoBridge，旧版不支持安全追加")
+var errUpgrade = errors.New("请先更新 iPhone 端 PhotoBridge，需要 0.9 或以上版本")
 
 type usbRequest struct {
-	AlbumPolicy string `json:"albumPolicy"`
-	Offset      int64  `json:"offset"`
-	Path        string `json:"path"`
-	Method      string `json:"method"`
-	Body        []byte `json:"body"`
-	Match       string `json:"match"`
-	Receiver    string `json:"receiver"`
-	Command     string `json:"command"`
+	Formats     []string `json:"formats,omitempty"`
+	Available   *int64   `json:"available,omitempty"`
+	AlbumPolicy string   `json:"albumPolicy"`
+	Offset      int64    `json:"offset"`
+	Path        string   `json:"path"`
+	Method      string   `json:"method"`
+	Body        []byte   `json:"body"`
+	Match       string   `json:"match"`
+	Receiver    string   `json:"receiver"`
+	Command     string   `json:"command"`
 }
 
 // Adapt the existing handler in memory. Never expose a Mac TCP listener or
 // create an arbitrary forwarding proxy. Stream file chunks straight to USB.
 type usbResponse struct {
+	meter      *progressMeter
 	closeAfter bool
 	header     http.Header
 	wire       *wire
@@ -158,13 +163,41 @@ func (out *usbResponse) Write(p []byte) (int, error) {
 		out.err = out.wire.send(p[:count])
 		if out.err == nil {
 			n += count
+			if out.meter != nil {
+				out.meter.sent(count, false)
+			}
 		}
 		p = p[count:]
 	}
 	return n, out.err
 }
 
+// Samples contain file payload only, never manifest bytes or already
+// downloaded ranges. Capacity is measured on the receiver, not estimated.
+type progressMeter struct {
+	last  time.Time
+	bytes int64
+	free  *int64
+}
+
+func (m *progressMeter) sent(n int, force bool) {
+	m.bytes += int64(n)
+	now := time.Now()
+	seconds := now.Sub(m.last).Seconds()
+	if seconds < 0.75 && !force {
+		return
+	}
+	data, _ := json.Marshal(struct {
+		Speed     float64 `json:"speed"`
+		Available *int64  `json:"available,omitempty"`
+	}{float64(m.bytes) / max(seconds, 0.001) / 1e6, m.free})
+	fmt.Fprintln(os.Stderr, "PB", string(data))
+	m.bytes = 0
+	m.last = now
+}
+
 func (s *server) usbSession(w *wire, once bool) error {
+	meter := progressMeter{last: time.Now()}
 	for {
 		w.conn.SetDeadline(time.Now().Add(5 * time.Minute))
 		frame, err := w.receive(20 << 10)
@@ -176,8 +209,19 @@ func (s *server) usbSession(w *wire, once bool) error {
 			(query.Method != "GET" && query.Method != "POST") {
 			return errPacket
 		}
-		if query.Path == "/v1/manifest" && s.j.Manifest.Mode == "usb" && query.AlbumPolicy != "append-v1" {
-			return errUpgrade
+		if query.Path == "/v1/manifest" && s.j.Manifest.Mode == "usb" {
+			if query.AlbumPolicy != "append-v1" || len(query.Formats) == 0 {
+				return errUpgrade
+			}
+			if err := s.reconcileFormats(query.Formats); err != nil {
+				return err
+			}
+		}
+		if s.live {
+			if query.Available != nil && *query.Available >= 0 {
+				meter.free = query.Available
+			}
+			meter.sent(0, query.Path == "/v1/complete")
 		}
 		if query.Path == "/v1/permission-blocked" && query.Method == "POST" {
 			logEvent(s.dir, event{Event: "permission_blocked"})
@@ -213,6 +257,9 @@ func (s *server) usbSession(w *wire, once bool) error {
 			}
 		}
 		out := &usbResponse{closeAfter: once && query.Path == "/v1/complete", header: make(http.Header), wire: w}
+		if s.live && strings.HasPrefix(query.Path, "/v1/files/") {
+			out.meter = &meter
+		}
 		s.ServeHTTP(out, req)
 		out.WriteHeader(200)
 		if out.err != nil {

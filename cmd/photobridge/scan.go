@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"syscall"
 	"unicode/utf8"
 )
@@ -25,11 +24,13 @@ type digest struct {
 	Size int64  `json:"size"`
 }
 type item struct {
-	ID     string  `json:"id"`
-	Name   string  `json:"name"`
-	Route  []node  `json:"route"` // v2 always contains just the selected album
-	Source *digest `json:"source,omitempty"`
-	Issue  string  `json:"issue,omitempty"`
+	Type     string  `json:"type,omitempty"`
+	Retrying bool    `json:"retrying,omitempty"`
+	ID       string  `json:"id"`
+	Name     string  `json:"name"`
+	Route    []node  `json:"route"` // v2 always contains just the selected album
+	Source   *digest `json:"source,omitempty"`
+	Issue    string  `json:"issue,omitempty"`
 }
 
 const manifestVersion = 2
@@ -265,19 +266,7 @@ func (j *job) addFile(e os.DirEntry) {
 	case !e.Type().IsRegular():
 		it.Issue = "special_file"
 	default:
-		switch strings.ToLower(filepath.Ext(it.Name)) {
-		case ".jpg", ".jpeg", ".png":
-			f, err := openSource(j.Root, path, false)
-			if err == nil {
-				it.Source, err = hashFile(f)
-				f.Close()
-			}
-			if err != nil {
-				it.Issue = "source_unstable"
-			}
-		default:
-			it.Issue = "unsupported"
-		}
+		inspectSource(j.Root, &it)
 	}
 	if it.Source != nil {
 		if j.Unsent == nil {

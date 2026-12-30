@@ -29,10 +29,30 @@ private enum ConnectionPhase: Equatable {
 private final class ConnectionDisplay: ObservableObject {
     @Published var state: ConnectionPhase = .waiting
     @Published var wifiWarning: String?
+    @Published var speed = 0.0
+    private var sampling: Task<Void, Never>?
+    func measure(_ meter: PayloadMeter?) {
+        sampling?.cancel()
+        speed = 0
+        guard let meter else { return }
+        sampling = Task { [weak self] in
+            var start = ProcessInfo.processInfo.systemUptime
+            var bytes = meter.snapshot()
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                let total = meter.snapshot()
+                self?.speed = Double(total - bytes) / max(0.001, now - start) / 1_000_000
+                bytes = total
+                start = now
+            }
+        }
+    }
     private var timeout: Task<Void, Never>?
     func set(_ next: ConnectionPhase) {
         timeout?.cancel()
         state = next
+        if case .receiving = next {} else { measure(nil) }
         if case .connected = next {
             timeout = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(11)) } catch { return }
@@ -203,8 +223,15 @@ private struct ReceiverView: View {
                 Image(systemName: state.kind?.symbol ?? (running ? "desktopcomputer" : "pause.circle"))
                     .font(.title3).foregroundStyle(state.kind == nil ? Color.secondary : Color.accentColor)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(state.title).font(.subheadline.weight(.semibold))
-                    if running {
+                    if case .receiving(let channel) = state, total > 0 {
+                        Text(message).font(.subheadline.weight(.semibold)).lineLimit(2)
+                        Text("接收速度：" + String(format: "%.2f MB/s", display.speed))
+                            .font(.subheadline.monospacedDigit())
+                        Text("连接模式：" + (channel == .usb ? "USB" : "无线")).font(.subheadline)
+                    } else {
+                        Text(state.title).font(.subheadline.weight(.semibold))
+                    }
+                    if running && !(total > 0 && state.kind != nil) {
                         if useWireless, state.kind == nil, let ip = LAN.address {
                             Text("无线地址 " + ip).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
                         }
@@ -448,7 +475,8 @@ private final class Worker {
                     let importer = try await Importer(transfer: transfer, library: PhotoLibrary(), base: base)
                     currentJob = importer.manifest.job
                     let title = importer.manifest.album.title
-                    update("正在接收「" + title + "」", 0, importer.manifest.items.count)
+                    let planned = command.action == "retry-selected" ? (command.only?.count ?? 0) : importer.manifest.items.count
+                    update("正在接收：" + title, 0, planned)
                     checkpoint("requesting photos access")
                     let auth = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
                     guard auth == .authorized else {
@@ -471,7 +499,9 @@ private final class Worker {
                     checkpoint("running import")
                     UIApplication.shared.isIdleTimerDisabled = true
                     defer { UIApplication.shared.isIdleTimerDisabled = false }
-                    let row = try await importer.run(command) { n, all in update("正在接收「" + title + "」", n, all) }
+                    display.measure(transfer.meter)
+                    defer { display.measure(nil) }
+                    let row = try await importer.run(command) { n, all in update("正在接收：" + title, n, all) }
                     completed = true
                     if let link = transfer.link { display.set(.connected(link)) }
                     report(row)
@@ -547,6 +577,8 @@ private struct ReportDetail: View {
     private func reason(_ value: String) -> String {
         switch value {
         case "bad_image": return "无法识别图片"
+        case "photo_rejected": return "系统照片拒绝了该原件"
+        case "unsupported_format": return "此设备不支持该格式"
         case "no_space": return "设备空间不足"
         case "storage": return "本机存储错误"
         case "source_changed": return "发送端原件已变化"
@@ -573,6 +605,21 @@ private struct ReportDetail: View {
                 LabeledContent("失败", value: "\(row.failed)")
                 LabeledContent("待核对", value: "\(row.pending)")
             }
+            if let files = row.failures, !files.isEmpty {
+                Section {
+                    ForEach(files) { file in
+                        NavigationLink {
+                            FailedPreview(job: row.id, file: file)
+                        } label: {
+                            VStack(alignment: .leading) {
+                                Text(file.name).lineLimit(2).truncationMode(.middle)
+                                Text(reason(file.reason)).font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } header: { Text("失败的图片") }
+                  footer: { Text("在 Mac 的失败详情中重试单张或全部失败项。") }
+            }
             if !row.reasons.isEmpty {
                 Section("需要处理") {
                     ForEach(row.reasons.keys.sorted(), id: \.self) { key in
@@ -581,5 +628,41 @@ private struct ReportDetail: View {
                 }
             }
         }.navigationTitle(row.title).navigationBarTitleDisplayMode(.large)
+    }
+}
+
+private struct FailedPreview: View {
+    let job: String
+    let file: ReceiveReport.FailedFile
+    @State private var image: UIImage?
+    @State private var loading = true
+
+    var body: some View {
+        VStack(spacing: 18) {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFit()
+            } else if loading {
+                ProgressView()
+            } else {
+                ContentUnavailableView("暂无预览", systemImage: "photo", description: Text("请在 Mac 端查看原文件。"))
+            }
+            Text(file.name).font(.callout).textSelection(.enabled)
+        }.padding().navigationTitle("失败的图片").navigationBarTitleDisplayMode(.inline)
+        .task {
+            defer { loading = false }
+            guard job.count == 48, job.allSatisfy(\.isHexDigit), file.id.count == 48, file.id.allSatisfy(\.isHexDigit),
+                  ["jpg", "jpeg", "png", "image"].contains(where: { file.stage == file.id + "." + $0 }) else { return }
+            let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            let url = root.appendingPathComponent(job).appendingPathComponent(file.stage)
+            let thumbnail = await Task.detached {
+                guard let source = try? ImageFormats.source(url) else { return nil as CGImage? }
+                return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 1800
+                ] as CFDictionary)
+            }.value
+            if let thumbnail { image = UIImage(cgImage: thumbnail) }
+        }
     }
 }

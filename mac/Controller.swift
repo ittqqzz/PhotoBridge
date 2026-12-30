@@ -111,6 +111,35 @@ final class Controller: ObservableObject {
     @Published var elapsed: TimeInterval = 0
     @Published var current: URL?
     @Published var progressText = ""
+    @Published var sendingSpeed: Double?
+    private var latestPulse = -Double.infinity
+
+    struct Pulse: Decodable {
+        let speed: Double
+        let available: Int64?
+    }
+
+    func receivePulse(_ pulse: Pulse) {
+        guard busy, !scanning, !stopping, let target = phone else { return }
+        latestPulse = ProcessInfo.processInfo.systemUptime
+        sendingSpeed = pulse.speed
+        if connection == nil, let previous = sendingInfo { applyInfo(previous, target) }
+        if let free = pulse.available, free >= 0, connection?.available != nil {
+            connection?.available = free
+        }
+    }
+    private var sendingInfo: ReceiverInfo?
+    func expireSpeed() {
+        if sendingSpeed != nil && ProcessInfo.processInfo.systemUptime - latestPulse > 2 { sendingSpeed = 0 }
+    }
+
+    var failedFolders: [URL] { folders.filter { (results[$0]?.failed ?? 0) > 0 } }
+    var failureCount: Int { failedFolders.reduce(0) { $0 + (results[$1]?.failed ?? 0) } }
+    var canRetry: Bool { saved && !editingKey && !busy && connection != nil && phone != nil }
+    func failures(_ folder: URL) -> [FailedImage] {
+        guard let report = read(FailureReport.self, ["report","--paths","--job",job(folder).path]) else { return [] }
+        return report.items.compactMap { FailedImage(folder: folder, entry: $0) }
+    }
     // Only the most recent list change can be undone. No source files,
     // receiver state or task directories are part of this operation.
     private struct Removal {
@@ -405,7 +434,7 @@ final class Controller: ObservableObject {
             connection = nil
             switch error {
             case DeviceError.pairing: connectionHint = !saved ? "待配对" : "需重新配对"
-            case DeviceError.upgrade: connectionHint = "请升级手机端至 0.8"
+            case DeviceError.upgrade: connectionHint = "请升级手机端至 0.9"
             default: connectionHint = "等待接收端"
             }
         }
@@ -537,7 +566,8 @@ final class Controller: ObservableObject {
         p.executableURL = tool
         p.arguments = args
         p.standardError = errors
-        p.standardOutput = FileHandle.nullDevice
+        let output = args.first == "prepare" ? Pipe() : nil
+        if let output { p.standardOutput = output } else { p.standardOutput = FileHandle.nullDevice }
         let pipe = Pipe()
         if input != nil { p.standardInput = pipe }
         worker = p
@@ -547,10 +577,20 @@ final class Controller: ObservableObject {
             try pipe.fileHandleForWriting.write(contentsOf: input)
             try pipe.fileHandleForWriting.close()
         }
-        let log = await Task.detached {
-            let data = errors.fileHandleForReading.readDataToEndOfFile()
+        let log = await Task.detached { [weak self] in
+            var log = ""
+            do {
+                for try await line in errors.fileHandleForReading.bytes.lines {
+                    if line.hasPrefix("PB "),
+                       let pulse = try? JSONDecoder().decode(Pulse.self, from: Data(line.dropFirst(3).utf8)) {
+                        await self?.receivePulse(pulse)
+                    } else {
+                        log = String((log + line + "\n").suffix(8192))
+                    }
+                }
+            } catch { log = "读取发送进度失败" }
             p.waitUntilExit()
-            return String(decoding: data, as: UTF8.self)
+            return log
         }.value
         if stopping { throw CancellationError() }
         guard p.terminationStatus == 0 else {
@@ -559,15 +599,20 @@ final class Controller: ObservableObject {
             throw NSError(domain: "PhotoBridge", code: p.terminationStatus == 12 ? 2 : 1,
                           userInfo: [NSLocalizedDescriptionKey: message.trimmingCharacters(in: .whitespacesAndNewlines)])
         }
+        if let output { return String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) }
         return log
     }
 
-    func start() async {
-        guard ready, let target = phone else { return }
+    func start(retry: RetrySelection? = nil) async {
+        guard canRetry, let target = phone, let info = connection else { return }
+        guard let formats = info.formats, !formats.isEmpty else { notice = DeviceError.upgrade.localizedDescription; return }
+        let batch = retry?.folders ?? queue
+        guard !batch.isEmpty, batch.allSatisfy(folders.contains) else { return }
+        if let retry, retry.device != target.device { notice = "设备已切换，请重新打开失败详情。"; return }
         lastRemoval = nil
         connectionEpoch += 1
         capacityWarning = nil
-        let batch = queue
+        var prepared: [URL] = []
         let device = target.device
         let key = profiles.key(device)
         let endpoint = profiles.cableID(for: device) ?? target.endpoint
@@ -580,7 +625,7 @@ final class Controller: ObservableObject {
         started = Date()
         elapsed = 0
         scanning = true
-        defer { scanning = false; current = nil; progressText = ""; busy = false; refresh() }
+        defer { sendingSpeed = nil; sendingInfo = nil; scanning = false; current = nil; progressText = ""; busy = false; refresh() }
         do {
             // Confirm every folder before sending the first byte of any album.
             for (index, folder) in batch.enumerated() {
@@ -590,14 +635,29 @@ final class Controller: ObservableObject {
                 progressText = "检查 \(index + 1)/\(batch.count) · \(folder.lastPathComponent)"
                 let dir = job(folder)
                 let known = FileManager.default.fileExists(atPath: dir.appendingPathComponent("manifest.json").path)
-                notice = "检查第一层图片，保留已有照片。"
-                _ = try await run([known ? "refresh" : "scan", "--source", folder.path,
-                                   "--album-parent", folder.deletingLastPathComponent().path,
-                                   "--job", dir.path, "--mode", "usb"])
+                var args = ["prepare", "--source", folder.path, "--job", dir.path, "--formats", formats.joined(separator: ",")]
+                if let retry {
+                    guard known else { notice = "任务已变化，请刷新后重新选择。"; return }
+                    notice = "只检查失败项，保留已核验的照片。"
+                    args += ["--failed", retry.item ?? "all"]
+                } else {
+                    notice = "检查第一层图片，保留已有照片。"
+                    _ = try await run([known ? "refresh" : "scan", "--source", folder.path,
+                                      "--album-parent", folder.deletingLastPathComponent().path,
+                                      "--job", dir.path, "--mode", "usb"])
+                }
+                let output = try await run(args)
+                let planned = try JSONDecoder().decode(Counts.self, from: Data(output.utf8))
                 update(folder)
                 guard let status = results[folder] else { notice = "读取任务失败，本次未同步。"; return }
-                try plan.add(status)
+                if planned.total == 0 && (retry != nil || (status.total > 0 && status.failed == status.total)) {
+                    waiting.remove(folder)
+                    continue
+                }
+                prepared.append(folder)
+                try plan.add(planned)
             }
+            guard !prepared.isEmpty else { notice = "没有可发送的图片，请点失败详情查看原因。"; return }
             current = nil
             scanning = false
             connectionEpoch += 1
@@ -614,25 +674,24 @@ final class Controller: ObservableObject {
                 notice = "空间检查未通过，本轮未传输。"
                 return
             }
-            for (index, folder) in batch.enumerated() {
+            sendingInfo = info
+            for (index, folder) in prepared.enumerated() {
                 guard !stopping else { throw CancellationError() }
                 current = folder
-                progressText = "同步 \(index + 1)/\(batch.count) · \(folder.lastPathComponent)"
+                progressText = (retry == nil ? "同步" : "重试") + " \(index + 1)/\(prepared.count) · \(folder.lastPathComponent)"
                 let dir = job(folder)
                 if verified(folder) { unchanged += 1 }
-                if let status = results[folder], status.completedCommand != nil {
-                    _ = try await run([status.failed > 0 ? "retry" : "resume", "--job", dir.path])
-                }
-                notice = "请保持 iPhone 解锁，并将 PhotoBridge 留在前台。"
+                sendingSpeed = 0
+                notice = ""
                 do {
-                    _ = try await run([target.transport, "--job", dir.path, "--device", endpoint, "--key", key.path, "--once"] + target.route)
+                    _ = try await run([target.transport, "--job", dir.path, "--device", endpoint, "--key", key.path, "--once", "--progress"] + target.route)
                 } catch let error as NSError where error.domain == "PhotoBridge" && error.code == 2 {
                     needsReset.insert(folder)
                     waiting.remove(folder)
                     update(folder)
                     continue
                 }
-                applyInfo(info, target)
+                if connection == nil { applyInfo(info, target) }
                 waiting.remove(folder)
                 needsReset.remove(folder)
                 checked.insert(folder)
@@ -642,6 +701,12 @@ final class Controller: ObservableObject {
             if !changed.isEmpty {
                 selected = Set(changed)
                 notice = "已选中 \(changed.count) 个原相簿或照片已变更的任务。请点「重置任务」后重新同步。"
+                return
+            }
+            if let retry {
+                let left = batch.reduce(0) { $0 + (results[$1]?.failed ?? 0) }
+                let recovered = max(0, retry.previous - left)
+                notice = "已恢复 \(recovered) 项，所选相簿仍有 \(left) 项失败。"
                 return
             }
             if unchanged == batch.count && batch.allSatisfy(verified) { notice = "没有新增图片，已核对原相簿。"; return }

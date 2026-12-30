@@ -4,7 +4,25 @@ import Network
 
 // Shared authenticated stream. USB binds loopback, Wi-Fi uses the separate
 // opt-in local listener, a distinct session label and explicit user verification for pairing.
+final class PayloadMeter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bytes: Int64 = 0
+    func add(_ amount: Int) {
+        lock.lock()
+        bytes += Int64(amount)
+        lock.unlock()
+    }
+    func snapshot() -> Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return bytes
+    }
+}
+
 final class USBChannel {
+    let meter = PayloadMeter()
+    private var sharesCapacity = false
+    private var lastCapacityCheck = -Double.infinity
     static let port: UInt16 = 29843
     private static let queue = DispatchQueue(label: "local.photobridge.usb")
     private let connection: NWConnection
@@ -28,6 +46,7 @@ final class USBChannel {
         incoming.start(queue: queue)
         let channel = USBChannel(connection: incoming, secret: secret)
         channel.link = kind
+        channel.sharesCapacity = share
         let job: String
         do { job = try await channel.authenticate() }
         catch let e as EnrollmentResult { throw e }
@@ -193,6 +212,8 @@ final class USBChannel {
         let receiver: String?
         let command: String?
         let offset: Int64?
+        let formats: [String]?
+        let available: Int64?
     }
     private struct Response: Decodable {
         let status: Int
@@ -213,10 +234,17 @@ final class USBChannel {
                 offset = length
             }
         }
+        let now = ProcessInfo.processInfo.systemUptime
+        var available: Int64?
+        if sharesCapacity && (now - lastCapacityCheck >= 2 || path == "/v1/complete") {
+            available = DeviceStorage.available()
+            lastCapacityCheck = now
+        }
         let query = Request(path: path, method: method, body: request.httpBody,
                             match: request.value(forHTTPHeaderField: "If-Match"),
                             receiver: request.value(forHTTPHeaderField: "X-Receiver"),
-                            command: request.value(forHTTPHeaderField: "X-Command"), offset: offset > 0 ? offset : nil)
+                            command: request.value(forHTTPHeaderField: "X-Command"), offset: offset > 0 ? offset : nil,
+                            formats: path == "/v1/manifest" ? ImageFormats.advertised : nil, available: available)
         do {
             try await seal(JSONEncoder().encode(query))
             let head = try JSONDecoder().decode(Response.self, from: try await open())
@@ -247,6 +275,7 @@ final class USBChannel {
                     total += Int64(chunk.count)
                     guard total <= size else { throw Failure.network }
                     try output.write(contentsOf: chunk)
+                    meter.add(chunk.count)
                 }
                 guard total == size else { throw Failure.network }
                 try output.close()

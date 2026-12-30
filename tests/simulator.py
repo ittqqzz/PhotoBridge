@@ -262,6 +262,8 @@ def main():
                 assert radio.check(resume, folder_count=2) == links
                 assert json.loads(audit.read_text()) == after and radio.report()["transport"] == "usb"
             print("PASS wrong key blocked, storage opt-in, new Wi-Fi album with 2 originals, USB resume unchanged", flush=True)
+            from formats import exercise_formats
+            exercise_formats(radio, flags, probe(0)["formats"], docs, container)
     finally:
         # This UUID can only come from the successful create above.
         subprocess.run(["xcrun", "simctl", "shutdown", udid], check=False)

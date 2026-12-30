@@ -14,6 +14,10 @@ struct ReceiveReport: Codable, Identifiable, Equatable {
     var finished = false
     var date = Date()
     var reasons: [String: Int] = [:]
+    struct FailedFile: Codable, Identifiable, Equatable {
+        let id, name, stage, reason: String
+    }
+    var failures: [FailedFile]?
     var pending: Int { max(0, total - verified - failed) }
     var clean: Bool { finished && failed == 0 && pending == 0 }
     var status: String {
@@ -23,12 +27,16 @@ struct ReceiveReport: Codable, Identifiable, Equatable {
         return "已完成"
     }
 
-    mutating func add(_ r: Receipt) {
+    mutating func add(_ r: Receipt, item: Item? = nil) {
         if r.status == "verified", r.member, r.originalName, let stage = r.stage, stage == r.library {
             verified += 1
             if r.reused == true { reused = (reused ?? 0) + 1 } else { bytes += stage.size }
         } else if r.status == "failed" {
             failed += 1
+            if let item {
+                if failures == nil { failures = [] }
+                failures?.append(FailedFile(id: item.id, name: item.name, stage: item.stagingName, reason: r.reason ?? ""))
+            }
         }
         if let reason = r.reason { reasons[reason, default: 0] += 1 }
     }
@@ -49,10 +57,25 @@ struct ReceiveReport: Codable, Identifiable, Equatable {
         var reports: [ReceiveReport] = []
         for dir in dirs where isID(dir.lastPathComponent) {
             let saved = try? dir.appendingPathComponent("summary.json").load(Self.self)
-            if let saved, saved.id == dir.lastPathComponent, saved.finished {
+            if var saved, saved.id == dir.lastPathComponent, saved.finished {
                 // Keep the evidence on disk but do not display a missing
                 // collection as an active album after a reset or deletion.
                 if let id = saved.collection, albumTitle(id) != saved.title { continue }
+                // Older reports have no filenames. Recover staged previews
+                // only from matching failed journals in this app's sandbox.
+                if saved.failed > 0 && saved.failures == nil {
+                    let paths = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
+                    var files: [FailedFile] = []
+                    for stage in paths.sorted() {
+                        let parts = stage.split(separator: ".")
+                        guard parts.count == 2, isID(String(parts[0])), ["jpg","jpeg","png"].contains(String(parts[1])),
+                              let record = try? dir.appendingPathComponent(String(parts[0]) + ".json").load(Legacy.self),
+                              record.acknowledged, record.receipt.status == "failed" else { continue }
+                        files.append(FailedFile(id: String(parts[0]), name: "旧任务图片 \(files.count + 1)",
+                                                stage: stage, reason: record.receipt.reason ?? ""))
+                    }
+                    saved.failures = files
+                }
                 reports.append(saved)
                 continue
             }

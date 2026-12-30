@@ -63,6 +63,7 @@ enum DeviceStorage {
 
 struct ProbeRequest: Decodable { let required: Int64 }
 struct ProbeResponse: Encodable {
+    let formats = ImageFormats.advertised
     let modelRevision = 1
     let model: String
     let system: String

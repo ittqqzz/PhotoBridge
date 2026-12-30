@@ -87,7 +87,7 @@ func TestFirstLevelImport(t *testing.T) {
 			base := filepath.Join(tmp, "receiver")
 			for pass := 0; pass < 2; pass++ {
 				if pass == 1 {
-					if err := save(filepath.Join(dir, "command.json"), command{randomID(), "retry"}); err != nil {
+					if err := save(filepath.Join(dir, "command.json"), command{ID: randomID(), Action: "retry"}); err != nil {
 						t.Fatal(err)
 					}
 				}

@@ -71,6 +71,13 @@ struct MainPanel: View {
     @State private var confirm = false
     @State private var resetTargets: [URL] = []
     @State private var reportFolder: URL?
+    @State private var failureFolders: [URL] = []
+    @State private var failureDevice = ""
+    private func showFailures(_ folders: [URL]) {
+        guard let id = m.deviceID, !m.busy else { return }
+        failureDevice = id
+        failureFolders = folders
+    }
     @State private var scope: Scope = .all
     private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
     private var status: String {
@@ -291,7 +298,13 @@ struct MainPanel: View {
         } else if m.verified(folder) && m.checked.contains(folder) {
             Label("已完成", systemImage: "checkmark.circle.fill").foregroundStyle(Color(red: 0.08, green: 0.57, blue: 0.36))
         } else if let c = m.results[folder], m.needsAttention(folder) {
-            Label(c.failed > 0 ? "\(c.failed) 项失败" : "待核对", systemImage: "exclamationmark.circle.fill").foregroundStyle(.orange)
+            if c.failed > 0 {
+                Button { showFailures([folder]) } label: {
+                    Label("\(c.failed) 项失败 ›", systemImage: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                }.buttonStyle(.plain).disabled(m.busy).help("查看失败的图片并重试")
+            } else {
+                Label("待核对", systemImage: "exclamationmark.circle.fill").foregroundStyle(.orange)
+            }
         } else {
             Text(m.results[folder] == nil ? "待同步" : (m.verified(folder) ? "上次已完成" : "待继续")).foregroundStyle(.secondary)
         }
@@ -316,6 +329,9 @@ struct MainPanel: View {
                 .monospacedDigit().frame(width: 104, alignment: .trailing)
             state(folder).frame(width: 116, alignment: .leading).padding(.leading, 20)
             Menu {
+                if (c?.failed ?? 0) > 0 {
+                    Button("失败详情与重试…") { showFailures([folder]) }.disabled(m.busy)
+                }
                 Button("查看报告") { reportFolder = folder }.disabled(c == nil || m.busy)
                 Button("查看日志") { m.showLog(folder) }.disabled(c == nil)
                 Divider()
@@ -344,7 +360,9 @@ struct MainPanel: View {
             }
             Spacer()
             if m.busy {
-                Text("\(Int(m.elapsed)) 秒").monospacedDigit()
+                if let speed = m.sendingSpeed {
+                    Text("发送速度：" + String(format: "%.2f MB/s", speed)).monospacedDigit().fontWeight(.medium)
+                } else { Text("\(Int(m.elapsed)) 秒").monospacedDigit() }
                 Button("停止本轮") { m.stop() }
             } else if m.connection == nil {
                 Button("连接 iPhone") { m.presentConnection() }.buttonStyle(SyncButton())
@@ -370,6 +388,21 @@ struct MainPanel: View {
             VStack(spacing: 0) {
                 toolbar
                 Divider()
+                if m.busy || m.connection != nil || m.failureCount > 0 {
+                    HStack(spacing: 10) {
+                        if m.busy || m.connection != nil {
+                            Label("同步时请保持 iPhone 解锁，勿将 PhotoBridge 切到后台", systemImage: "exclamationmark.triangle.fill")
+                                .font(.body.weight(.semibold)).foregroundStyle(.primary)
+                                .symbolRenderingMode(.multicolor).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        if m.failureCount > 0 {
+                            Button("失败详情与重试 (\(m.failureCount))") { showFailures(m.failedFolders) }
+                                .disabled(m.busy)
+                        }
+                    }.padding(.horizontal, 22).padding(.vertical, 11).background(.orange.opacity(0.14))
+                    Divider()
+                }
                 columnHeadings
                 Divider()
                 if rows(scope).isEmpty {
@@ -392,10 +425,17 @@ struct MainPanel: View {
         }
         .frame(minWidth: 865, minHeight: 494)
         .onReceive(timer) { _ in m.poll() }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in m.expireSpeed() }
+        .sheet(isPresented: Binding(get: { !failureFolders.isEmpty }, set: { if !$0 { failureFolders = [] } })) {
+            FailurePanel(model: m, folders: failureFolders, device: failureDevice)
+        }
         .sheet(isPresented: $m.editingKey, onDismiss: { m.closeConnection() }) { pairing }
         .sheet(isPresented: Binding(get: { reportFolder != nil }, set: { if !$0 { reportFolder = nil } })) {
             if let folder = reportFolder, let counts = m.results[folder] {
-                AlbumSummary(folder: folder, counts: counts) { m.showReport(folder) }
+                AlbumSummary(folder: folder, counts: counts, details: {
+                    reportFolder = nil
+                    showFailures([folder])
+                }) { m.showReport(folder) }
             }
         }
         .sheet(isPresented: Binding(get: { !resetTargets.isEmpty }, set: { if !$0 { resetTargets = [] } })) {
@@ -441,15 +481,10 @@ struct MainPanel: View {
 private struct AlbumSummary: View {
     let folder: URL
     let counts: Counts
+    let details: () -> Void
     let export: () -> Void
     @Environment(\.dismiss) private var dismiss
-    private let causes = [
-        "unsupported": "不支持的文件类型", "bad_image": "图片损坏或格式不匹配", "no_space": "设备空间不足",
-        "membership": "相簿归属待核对", "readback_mismatch": "图库原件不一致", "stage_mismatch": "传输内容不一致",
-        "source_changed": "原文件有变化", "filename": "文件名不一致", "no_receipt": "尚未收到结果",
-        "library_error": "图库暂不可用", "unresolved": "上次写入结果待确认", "source_unstable": "原文件无法稳定读取",
-        "symlink": "符号链接", "special_file": "特殊文件", "network": "连接中断", "storage": "存储错误"
-    ]
+    private let causes = FailedImage.reasons
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
@@ -472,6 +507,7 @@ private struct AlbumSummary: View {
             }
             Divider()
             HStack {
+                if counts.failed > 0 { Button("失败详情与重试", action: details) }
                 Button("导出 JSON") { export() }
                 Spacer()
                 Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)

@@ -34,6 +34,7 @@ struct TestWindow {
                 --device) device="$2"; shift 2;;
                 --required) required="$2"; shift 2;;
                 --wifi) wifi="$2"; shift 2;;
+                --failed) echo "$2" >> selections; shift 2;;
                 *) shift;;
             esac
         done
@@ -51,16 +52,24 @@ struct TestWindow {
             capacity=ok
             if [[ -e low && "$required" != 0 ]]; then capacity=low; fi
             echo "$required" > requirement
-            printf '{"model":"iPhone 18 Pro","system":"27.3.1","transport":"%s","capacity":"%s","available":7500000000}' "$route" "$capacity";;
+            printf '{"model":"iPhone 18 Pro","system":"27.3.1","transport":"%s","capacity":"%s","formats":["public.jpeg","public.png"],"available":7500000000}' "$route" "$capacity";;
           enroll) read -r input; test "$input" = K7M2Q8; echo "$device" >"$key";;
+          prepare) echo '{"verified":0,"failed":0,"pending":1,"total":1,"pendingBytes":1000,"largestPending":1000}';;
           resume|retry) true;;
           refresh) test -f "$job/manifest.json";;
           scan) if [[ -e cancel && "$src" == */二 ]]; then echo 'photobridge: 已取消' >&2; exit 1; fi
             mkdir "$job"; touch "$job/manifest.json";;
-          status) if [[ -e "$job/done" ]]; then
+          report) echo '{"items":[{"status":"verified","id":"old"},{"status":"failed","id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":"sample.heic","reason":"bad_image"}]}';;
+          status) if [[ -e "$job/problem" ]]; then
+              echo '{"verified":1,"failed":1,"pending":0,"total":2,"pendingBytes":1000,"largestPending":1000,"completedCommand":"test"}'
+            elif [[ -e "$job/done" ]]; then
               echo '{"verified":1,"failed":0,"pending":0,"total":1,"pendingBytes":0,"largestPending":0,"completedCommand":"test"}'
             else echo '{"verified":0,"failed":0,"pending":1,"total":1,"pendingBytes":1000,"largestPending":1000}'; fi;;
           usb|wifi) if [[ -e "$job/stale" ]]; then exit 12; fi
+            if [[ -e "$job/problem" ]]; then
+              echo 'PB {"speed":4.25,"available":6543210000}' >&2
+              mv "$job/problem" "$job/resolved"
+            fi
             touch "$job/done";;
           *) exit 1;;
         esac
@@ -91,6 +100,24 @@ struct TestWindow {
         await m.start()
         let after = try String(contentsOf: calls, encoding: .utf8).components(separatedBy: "\n")
         precondition(after.filter { $0 == "usb" }.count == 7)
+        let prior = try String(contentsOf: calls, encoding: .utf8)
+        let targetID = String(repeating: "a", count: 48)
+        for folder in list { try Data().write(to: m.job(folder).appendingPathComponent("problem")) }
+        m.refresh()
+        let failures = m.failures(list[0])
+        precondition(failures.count == 1 && failures.first?.id == targetID && m.failureCount == 3)
+        let oldDevice = m.deviceID!
+        await m.start(retry: RetrySelection(folders: list, item: nil, device: "other", previous: 3))
+        precondition(m.failureCount == 3)
+        await m.start(retry: RetrySelection(folders: [list[0]], item: targetID, device: oldDevice, previous: 1))
+        precondition(m.failureCount == 2 && m.connection?.available == 6543210000 && m.sendingSpeed == nil)
+        await m.start(retry: RetrySelection(folders: m.failedFolders, item: nil, device: oldDevice, previous: 2))
+        let selections = try String(contentsOf: work.appendingPathComponent("selections"), encoding: .utf8)
+        let history = try String(contentsOf: calls, encoding: .utf8).dropFirst(prior.count).split(separator: "\n")
+        precondition(selections == "\(targetID)\nall\nall\n" && m.failureCount == 0)
+        precondition(!history.contains("scan") && !history.contains("refresh") && history.filter({ $0 == "usb" }).count == 3)
+        precondition(FailedImage(folder: list[0], entry: .init(id: targetID, status: "failed", path: "../escape", reason: nil, type: nil)) == nil)
+        print("PASS failure details, wrong-device block, retry single and across folders, live capacity, no rescan")
         var entry = CodeEntry()
         for c in "k7m2q8" { entry.insert(String(c)) }
         precondition(entry.text == "K7M2Q8")
@@ -311,6 +338,7 @@ struct TestWindow {
             }
         }
         model.select(Array(model.folders.suffix(3)), all: true)
+        model.results[model.folders[2]] = Counts(verified: 252, failed: 2, pending: 0, total: 254, completedCommand: "test")
         if let icon = NSImage(contentsOfFile: ".local/AppIcon.iconset/icon_128x128.png") {
             app.applicationIconImage = icon
         }

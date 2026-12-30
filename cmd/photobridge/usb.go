@@ -15,6 +15,7 @@ import (
 )
 
 type usbOptions struct {
+	progress                       bool
 	keyPath, device, testMux, wifi string
 	testWifi                       bool
 	once                           bool
@@ -76,6 +77,7 @@ func runUSB(dir string, j *job, options usbOptions) error {
 	logEvent(dir, event{Event: "usb_start"})
 	defer logEvent(dir, event{Event: "usb_stop"})
 	server := newServer(dir, j)
+	server.live = options.progress
 	if err := server.restoreLinks(); err != nil {
 		return err
 	}

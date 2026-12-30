@@ -35,7 +35,7 @@ func (r receipt) valid(it item, mode string) bool {
 	}
 	if r.Status == "pending" || r.Status == "failed" {
 		switch r.Reason {
-		case "name_conflict", "network", "source_changed", "stage_mismatch", "bad_image", "no_space", "library_error", "readback_mismatch", "membership", "filename", "unresolved", "storage":
+		case "unsupported_format", "photo_rejected", "name_conflict", "network", "source_changed", "stage_mismatch", "bad_image", "no_space", "library_error", "readback_mismatch", "membership", "filename", "unresolved", "storage":
 			return true
 		}
 	}
@@ -66,6 +66,9 @@ func current(dir string, it item, mode string) (receipt, error) {
 	var r receipt
 	err := read(receiptPath(dir, it.ID), &r)
 	if errors.Is(err, os.ErrNotExist) {
+		if it.Retrying {
+			return receipt{Status: "failed", Reason: "retry_ready"}, nil
+		}
 		return receipt{Status: "pending", Reason: "no_receipt"}, nil
 	}
 	if err != nil || !r.valid(it, mode) {
@@ -98,6 +101,7 @@ func (c *counts) add(status string) {
 }
 
 type detail struct {
+	Type   string  `json:"type,omitempty"`
 	ID     string  `json:"id"`
 	Path   string  `json:"path,omitempty"`
 	Target string  `json:"target"`
@@ -149,7 +153,7 @@ func summarize(dir string, j *job, details, paths bool) (report, error) {
 				return report{}, errors.New("invalid plan size")
 			}
 			out.CandidateBytes += it.Source.Size
-			if !r.done() {
+			if !r.done() && it.Issue == "" {
 				out.PendingBytes += it.Source.Size
 				out.LargestPending = max(out.LargestPending, it.Source.Size)
 			}
@@ -171,7 +175,7 @@ func summarize(dir string, j *job, details, paths bool) (report, error) {
 			out.Reasons[r.Reason]++
 		}
 		if details {
-			d := detail{ID: it.ID, Source: it.Source, Target: target, receipt: r}
+			d := detail{Type: it.Type, ID: it.ID, Source: it.Source, Target: target, receipt: r}
 			if paths {
 				d.Path = j.Paths[it.ID]
 			}

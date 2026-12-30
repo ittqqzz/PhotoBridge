@@ -24,7 +24,8 @@ struct ReceiverInfo: Codable, Equatable {
     var model: String
     let system, transport, capacity: String
     var modelRevision: Int? = nil
-    let available: Int64?
+    var available: Int64?
+    var formats: [String]? = nil
     var storageText: String {
         guard let available else { return "可用空间未共享" }
         return "可用 " + ByteCountFormatter.string(fromByteCount: available, countStyle: .file)
@@ -55,7 +56,7 @@ enum DeviceError: LocalizedError {
         case .plan: return "无法计算待同步文件大小，请重新检查文件夹。"
         case .offline: return "请打开 iPhone 端 PhotoBridge，检查连接后再试。"
         case .pairing: return "原配对已失效，请重新配对。"
-        case .upgrade: return "请更新 iPhone 端 PhotoBridge 至 0.8。"
+        case .upgrade: return "请先更新 iPhone 端 PhotoBridge 至 0.9 或以上版本。"
         }
     }
 }

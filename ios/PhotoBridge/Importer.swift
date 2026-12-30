@@ -81,13 +81,16 @@ final class Importer {
     @discardableResult
     func run(_ command: Command, progress: @MainActor (Int, Int) -> Void) async throws -> ReceiveReport {
         try Task.checkCancellation()
-        events.record(command.action == "retry" ? "retry" : "resume")
+        let selective = command.action == "retry-selected"
+        let work = manifest.items.filter { command.includes($0.id) }
+        if selective && (work.isEmpty || work.count != command.only?.count) { throw Failure.unresolved }
+        events.record(command.action == "resume" ? "resume" : "retry")
         // Check the remaining plan on the phone before reserving even an
         // empty album. An old receipt saves bytes only for this same job.
         if transfer.link != nil {
             var remaining: Int64 = 0, largest: Int64 = 0
             do {
-                for item in manifest.items {
+                for item in work {
                     let log = directory.appendingPathComponent(item.id + ".json")
                     if let old = try log.load(Journal.self), old.done { continue }
                     guard let size = item.source?.size, size >= 0, size <= Int64.max - remaining else { throw Failure.no_space }
@@ -141,12 +144,21 @@ final class Importer {
         var summary = ReceiveReport(id: manifest.job, title: node.title, total: manifest.items.count)
         summary.collection = album
         summary.persist(in: directory)
-        for (index, item) in manifest.items.enumerated() {
+        // Rebuild the full historical summary without processing other
+        // items. Progress and space reservations cover only this selection.
+        if selective {
+            for item in manifest.items where !command.includes(item.id) {
+                if let old = try directory.appendingPathComponent(item.id + ".json").load(Journal.self) {
+                    summary.add(old.receipt, item: item)
+                }
+            }
+        }
+        for (index, item) in work.enumerated() {
             try Task.checkCancellation()
-            let receipt = try await process(item, album: album, candidates: existingByName[item.name] ?? [], retry: command.action == "retry")
-            summary.add(receipt)
+            let receipt = try await process(item, album: album, candidates: existingByName[item.name] ?? [], retry: selective || command.action == "retry")
+            summary.add(receipt, item: item)
             if index % 50 == 49 { summary.persist(in: directory) }
-            await progress(index + 1, manifest.items.count)
+            await progress(index + 1, work.count)
         }
         try await transfer.complete(command)
         events.record("pass_complete")
@@ -159,9 +171,7 @@ final class Importer {
     private func process(_ item: Item, album: String, candidates: [String], retry: Bool) async throws -> Receipt {
         guard let source = item.source else { throw Failure.unresolved }
         let log = directory.appendingPathComponent(item.id + ".json")
-        let ext = (item.name as NSString).pathExtension.lowercased()
-        guard ["jpg","jpeg","png"].contains(ext) else { throw Failure.bad_image }
-        let stage = directory.appendingPathComponent(item.id + "." + ext)
+        let stage = directory.appendingPathComponent(item.stagingName)
         var asset = directory.appendingPathComponent("asset-" + item.id)
         var journal = try log.load(Journal.self) ??
             Journal(receipt: Receipt(status: "pending", attempt: 0))
@@ -283,6 +293,12 @@ final class Importer {
                     throw Failure.album_conflict
                 }
                 let reason = (error as? Failure) ?? .storage
+                // Only a definite PhotoKit rejection rolls back this placeholder.
+                // An ambiguous transaction must keep its original reservation.
+                if reason == .photo_rejected {
+                    try FileManager.default.removeItem(at: asset)
+                    journal.receipt.asset = nil
+                }
                 let reservation = try asset.load(Reservation.self)
                 if let id = reservation?.id { journal.receipt.asset = id }
                 // Once submission is possible, a retry may only look up the same object.
