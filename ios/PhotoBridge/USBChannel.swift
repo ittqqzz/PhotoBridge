@@ -20,6 +20,7 @@ final class PayloadMeter: @unchecked Sendable {
 }
 
 final class USBChannel {
+    private static let exportID = "PhotoBridge/export/1----------------------------"
     let meter = PayloadMeter()
     private var sharesCapacity = false
     private var lastCapacityCheck = -Double.infinity
@@ -40,7 +41,9 @@ final class USBChannel {
 
     deinit { connection.cancel() }
 
-    static func receive(_ inbox: LinkInbox, secret: Data, share: Bool) async throws -> Transfer {
+    @MainActor
+    static func receive(_ inbox: LinkInbox, secret: Data, share: Bool,
+                        export: ((USBChannel) async -> Void)? = nil) async throws -> Transfer {
         let (incoming, kind) = try await inbox.next()
         try Task.checkCancellation()
         incoming.start(queue: queue)
@@ -54,9 +57,14 @@ final class USBChannel {
         if job == "PhotoBridge/status/1----------------------------" {
             let request = try JSONDecoder().decode(ProbeRequest.self, from: try await channel.open())
             guard request.required >= 0 else { throw Failure.network }
-            let response = await ProbeResponse.make(kind, required: request.required, share: share)
+            let response = ProbeResponse.make(kind, required: request.required, share: share)
             try await channel.seal(JSONEncoder().encode(response))
             throw LinkSignal.heartbeat(kind, response.capacity)
+        }
+        if job == exportID {
+            if kind == .usb { await export?(channel) }
+            incoming.cancel()
+            throw LinkSignal.exportFinished
         }
         guard job.count == 48 else { throw Failure.network }
         return Transfer(usb: channel, job: job)
@@ -94,10 +102,10 @@ final class USBChannel {
         throw Failure.network
     }
 
-    private func timed<T>(_ operation: () async throws -> T) async throws -> T {
+    private func timed<T>(timeout: Int? = nil, _ operation: () async throws -> T) async throws -> T {
         try Task.checkCancellation()
         let timer = DispatchWorkItem { [connection] in connection.cancel() }
-        Self.queue.asyncAfter(deadline: .now() + (authenticated ? 30 : 5), execute: timer)
+        Self.queue.asyncAfter(deadline: .now() + .seconds(timeout ?? (authenticated ? 30 : 5)), execute: timer)
         defer { timer.cancel() }
         return try await withTaskCancellationHandler(operation: operation) { [connection] in
             connection.cancel()
@@ -115,11 +123,11 @@ final class USBChannel {
         }
     }
 
-    private func read(_ length: Int) async throws -> Data {
+    private func read(_ length: Int, timeout: Int? = nil) async throws -> Data {
         var data = Data(capacity: length)
         while data.count < length {
             let remaining = min(length - data.count, 64 * 1024)
-            let part: Data = try await timed {
+            let part: Data = try await timed(timeout: timeout) {
                 try await withCheckedThrowingContinuation { continuation in
                     connection.receive(minimumIncompleteLength: remaining, maximumLength: remaining) { bytes, _, _, error in
                         if let bytes, !bytes.isEmpty, error == nil { continuation.resume(returning: bytes) }
@@ -182,8 +190,8 @@ final class USBChannel {
         return try AES.GCM.Nonce(data: Data(prefix.utf8) + bytes)
     }
 
-    private func seal(_ data: Data) async throws {
-        guard data.count <= 20 * 1024 else { throw Failure.network }
+    func seal(_ data: Data, limit: Int = 20 * 1024) async throws {
+        guard data.count <= limit else { throw Failure.network }
         let box = try AES.GCM.seal(data, using: sessionKey, nonce: nonce("ios1", sent))
         sent += 1
         let length = UInt32(box.ciphertext.count + box.tag.count).bigEndian
@@ -191,8 +199,8 @@ final class USBChannel {
         try await write(header + box.ciphertext + box.tag)
     }
 
-    private func open() async throws -> Data {
-        let header = try await read(4)
+    func open(timeout: Int? = nil) async throws -> Data {
+        let header = try await read(4, timeout: timeout)
         let count = header.reduce(0) { $0 * 256 + Int($1) }
         guard (16...(256 * 1024 + 16)).contains(count) else { throw Failure.network }
         let data = try await read(count)

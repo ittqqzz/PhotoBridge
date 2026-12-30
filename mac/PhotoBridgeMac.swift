@@ -73,6 +73,8 @@ struct MainPanel: View {
     @State private var reportFolder: URL?
     @State private var failureFolders: [URL] = []
     @State private var failureDevice = ""
+    @State private var showExport = false
+    @State private var connectAfterExport = false
     private func showFailures(_ folders: [URL]) {
         guard let id = m.deviceID, !m.busy else { return }
         failureDevice = id
@@ -259,6 +261,9 @@ struct MainPanel: View {
         HStack(spacing: 14) {
             Text(scope.rawValue).font(.system(size: 22, weight: .semibold))
             Spacer()
+            Button { showExport = true } label: {
+                Label("从 iPhone 导出", systemImage: "square.and.arrow.up")
+            }.disabled(m.busy)
             Button { m.clearSelected() } label: {
                 Label("清除", systemImage: "minus.circle")
             }.disabled(m.busy || m.selected.isEmpty)
@@ -430,6 +435,17 @@ struct MainPanel: View {
             FailurePanel(model: m, folders: failureFolders, device: failureDevice)
         }
         .sheet(isPresented: $m.editingKey, onDismiss: { m.closeConnection() }) { pairing }
+        .sheet(isPresented: $showExport, onDismiss: {
+            if connectAfterExport {
+                connectAfterExport = false
+                m.presentConnection()
+            }
+        }) {
+            AlbumExportPanel(model: m) {
+                connectAfterExport = true
+                showExport = false
+            }
+        }
         .sheet(isPresented: Binding(get: { reportFolder != nil }, set: { if !$0 { reportFolder = nil } })) {
             if let folder = reportFolder, let counts = m.results[folder] {
                 AlbumSummary(folder: folder, counts: counts, details: {

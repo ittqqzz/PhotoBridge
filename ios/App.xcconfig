@@ -2,14 +2,14 @@ PRODUCT_BUNDLE_IDENTIFIER = local.photobridge.receiver
 PRODUCT_NAME = PhotoBridge
 SUPPORTED_PLATFORMS = iphoneos iphonesimulator
 TARGETED_DEVICE_FAMILY = 1
-CURRENT_PROJECT_VERSION = 9
-MARKETING_VERSION = 0.9.0
+CURRENT_PROJECT_VERSION = 10
+MARKETING_VERSION = 0.9.1
 INFOPLIST_FILE = AppInfo.plist
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
 GENERATE_INFOPLIST_FILE = YES
 INFOPLIST_KEY_UILaunchScreen_Generation = YES
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
-INFOPLIST_KEY_NSPhotoLibraryUsageDescription = PhotoBridge 需要创建相簿并回读导入的原件，逐项核对内容与归属。
+INFOPLIST_KEY_NSPhotoLibraryUsageDescription = PhotoBridge 需要创建相簿、核对导入原件，并按你的选择将 iPhone 相簿导出到 Mac。
 INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = PhotoBridge 需要将来自 Mac 的原始图片写入指定相簿。
 ALWAYS_SEARCH_USER_PATHS = NO
 

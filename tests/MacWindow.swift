@@ -30,6 +30,7 @@ struct TestWindow {
             case "$1" in
                 --job) job="$2"; shift 2;;
                 --source) src="$2"; shift 2;;
+                --out) destination="$2"; shift 2;;
                 --key) key="$2"; shift 2;;
                 --device) device="$2"; shift 2;;
                 --required) required="$2"; shift 2;;
@@ -54,6 +55,14 @@ struct TestWindow {
             echo "$required" > requirement
             printf '{"model":"iPhone 18 Pro","system":"27.3.1","transport":"%s","capacity":"%s","formats":["public.jpeg","public.png"],"available":7500000000}' "$route" "$capacity";;
           enroll) read -r input; test "$input" = K7M2Q8; echo "$device" >"$key";;
+          export-albums)
+            [[ "$(cat "$key")" == "$device" && -z "${wifi:-}" ]]
+            echo '{"version":1,"albums":[{"id":"first","title":"相簿一","folders":[{"title":"测试文件夹"}],"count":2},{"id":"second","title":"相簿二","folders":[],"count":1}]}';;
+          export)
+            [[ "$(cat "$key")" == "$device" && -z "${wifi:-}" && -d "$destination" ]]
+            test "$(cat)" = '["second"]'
+            echo 'PB {"total":1,"processed":1,"verified":1,"failed":0,"files":1,"speed":4.25}' >&2
+            printf '{"total":1,"processed":1,"verified":1,"failed":0,"files":1,"status":"complete","report":"%s/report.json"}' "$destination";;
           prepare) echo '{"verified":0,"failed":0,"pending":1,"total":1,"pendingBytes":1000,"largestPending":1000}';;
           resume|retry) true;;
           refresh) test -f "$job/manifest.json";;
@@ -87,6 +96,15 @@ struct TestWindow {
         precondition(m.validKey)
         await m.saveKey()
         precondition(m.ready && m.keyInput.isEmpty)
+        let exportPhone = m.phone!
+        let catalog = try await m.exportCommand(AlbumExportCatalog.self, for: exportPhone)
+        precondition(catalog.albums.map(\.title) == ["相簿一", "相簿二"] &&
+                     catalog.albums.first?.parentPath == "测试文件夹")
+        let exported = try await m.exportCommand(AlbumExportOutcome.self, for: exportPhone,
+                                                 selection: ["second"], destination: extra)
+        precondition(exported.verified == 1 && exported.files == 1 &&
+                     exported.report == extra.appendingPathComponent("report.json").path && !m.busy)
+        print("PASS USB export catalog, selected album IDs, destination and report result")
         try Data().write(to: work.appendingPathComponent("cancel"))
         await m.start()
         let calls = work.appendingPathComponent("calls")

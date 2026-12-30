@@ -17,11 +17,11 @@ cat >"$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>PhotoBridge</string>
 <key>CFBundleExecutable</key><string>PhotoBridge</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.9.0</string>
+<key>CFBundleShortVersionString</key><string>0.9.1</string>
 <key>CFBundleIconFile</key><string>PhotoBridgeUnified.icns</string>
-<key>CFBundleVersion</key><string>9</string>
+<key>CFBundleVersion</key><string>10</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>NSDesktopFolderUsageDescription</key><string>用于显示你指定的测试子文件夹，并在你确认同步后读取所选相簿的第一层图片。</string>
+<key>NSDesktopFolderUsageDescription</key><string>用于读取你选中的同步文件夹，或将 iPhone 相簿写入你选中的导出文件夹。</string>
 <key>NSLocalNetworkUsageDescription</key><string>发现已配对的 iPhone，通过同一局域网传输并核验原图。</string>
 <key>NSBonjourServices</key><array><string>_photobridge._tcp</string></array>
 <key>NSPrincipalClass</key><string>NSApplication</string>

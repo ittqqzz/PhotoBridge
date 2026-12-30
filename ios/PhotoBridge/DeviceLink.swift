@@ -35,6 +35,7 @@ enum LinkKind: String, Codable {
 }
 
 enum LinkSignal: Error {
+    case exportFinished
     case heartbeat(LinkKind, String)
     case rejected
 }

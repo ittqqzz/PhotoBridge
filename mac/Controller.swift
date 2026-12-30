@@ -112,6 +112,7 @@ final class Controller: ObservableObject {
     @Published var current: URL?
     @Published var progressText = ""
     @Published var sendingSpeed: Double?
+    @Published var albumExportProgress: AlbumExportProgress?
     private var latestPulse = -Double.infinity
 
     struct Pulse: Decodable {
@@ -131,6 +132,9 @@ final class Controller: ObservableObject {
     private var sendingInfo: ReceiverInfo?
     func expireSpeed() {
         if sendingSpeed != nil && ProcessInfo.processInfo.systemUptime - latestPulse > 2 { sendingSpeed = 0 }
+        if albumExportProgress?.speed != 0 && ProcessInfo.processInfo.systemUptime - latestPulse > 2 {
+            albumExportProgress?.speed = 0
+        }
     }
 
     var failedFolders: [URL] { folders.filter { (results[$0]?.failed ?? 0) > 0 } }
@@ -559,6 +563,67 @@ final class Controller: ObservableObject {
         guard busy else { return }
         stopping = true
         if let worker, worker.isRunning { worker.terminate() }
+    }
+
+    var canBrowseExportAlbums: Bool { !busy && saved && phone?.transport == "usb" }
+
+    func exportCommand<T: Decodable>(_ type: T.Type, for target: Phone,
+                                      selection: Set<String>? = nil, destination: URL? = nil) async throws -> T {
+        guard canBrowseExportAlbums, phone == target else { throw DeviceError.offline }
+        let input = try selection.map { try JSONEncoder().encode($0.sorted()) }
+        let args = destination.map { ["export", "--progress", "--out", $0.path] } ?? ["export-albums"]
+        let p = Process(), output = Pipe(), errors = Pipe(), stdin = Pipe()
+        p.executableURL = tool
+        p.arguments = args + ["--device", target.endpoint, "--key", profiles.key(target.device).path]
+        p.standardOutput = output
+        p.standardError = errors
+        if input != nil { p.standardInput = stdin }
+        busy = true
+        stopping = false
+        worker = p
+        connectionEpoch += 1
+        albumExportProgress = nil
+        defer {
+            worker = nil
+            busy = false
+            albumExportProgress = nil
+        }
+        try p.run()
+        let reader = Task.detached { output.fileHandleForReading.readDataToEndOfFile() }
+        let logger = Task.detached { [weak self] in
+            var message = ""
+            do {
+                for try await line in errors.fileHandleForReading.bytes.lines {
+                    if line.hasPrefix("PB "),
+                       let progress = try? JSONDecoder().decode(AlbumExportProgress.self, from: Data(line.dropFirst(3).utf8)) {
+                        await self?.updateAlbumExport(progress)
+                    } else {
+                        message = String((message + line + "\n").suffix(8192))
+                    }
+                }
+            } catch { message = error.localizedDescription }
+            return message
+        }
+        if let input {
+            defer { try? stdin.fileHandleForWriting.close() }
+            do { try stdin.fileHandleForWriting.write(contentsOf: input) }
+            catch { p.terminate(); throw error }
+        }
+        let data = await reader.value
+        let log = await logger.value
+        p.waitUntilExit()
+        if p.terminationStatus == 0 { return try JSONDecoder().decode(type, from: data) }
+        if stopping { throw CancellationError() }
+        if p.terminationStatus == 13 { throw DeviceError.pairing }
+        let message = p.terminationStatus == 14 ? "请将 iPhone 端更新到支持导出的 PhotoBridge。" :
+            (log.components(separatedBy: "photobridge: ").last ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        throw NSError(domain: "PhotoBridgeExport", code: Int(p.terminationStatus),
+                      userInfo: [NSLocalizedDescriptionKey: message.isEmpty ? "无法连接 iPhone，请检查 USB 连接。" : message])
+    }
+
+    private func updateAlbumExport(_ progress: AlbumExportProgress) {
+        latestPulse = ProcessInfo.processInfo.systemUptime
+        albumExportProgress = progress
     }
 
     private func run(_ args: [String], input: Data? = nil) async throws -> String {

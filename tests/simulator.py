@@ -1,5 +1,6 @@
 """Run only in a disposable, newly created iPhone simulator with generated samples."""
 import argparse
+import hashlib
 import json
 from contextlib import contextmanager
 from pathlib import Path
@@ -63,6 +64,68 @@ def save_report(test):
     (test.root / "report.json").write_text(
         json.dumps(test.report(), ensure_ascii=False, indent=2) + "\n"
     )
+
+
+def check_export(test, docs, udid, key):
+    fixture = docs / "export-fixture"
+    first = fixture / "first" / "sample.jpg"
+    second = fixture / "second" / "sample.jpg"
+    for target, source in [(first, "海边.jpg"), (second, "01相机.jpg")]:
+        target.parent.mkdir(parents=True)
+        shutil.copyfile(test.root / "samples" / "A 旅行" / source, target)
+    pair = test.root / "export.key"
+    pair.write_text(key.hex() + "\n")
+    pair.chmod(0o600)
+    destination = test.root / "export"
+    destination.mkdir()
+    occupied = destination / "导出测试"
+    occupied.mkdir()
+    (occupied / "existing.txt").write_text("existing fixture")
+    sim("launch", "--terminate-running-process", udid, BUNDLE, "--audit", "--test-usb")
+    with Cable(test, 29843) as cable:
+        route = ["--test-mux", cable.path, "--device", hashlib.sha256(cable.serial.encode()).hexdigest()[:24],
+                 "--key", pair]
+        def catalog():
+            result = subprocess.run([GO, "export-albums", *route], capture_output=True, timeout=12)
+            return json.loads(result.stdout) if result.returncode == 0 else None
+
+        def permission_required():
+            result = subprocess.run([GO, "export-albums", *route], capture_output=True, timeout=12)
+            return result.returncode != 0 and "允许导出" in result.stderr.decode()
+
+        wait_for(permission_required, 20)
+        sim("launch", "--terminate-running-process", udid, BUNDLE, "--test-usb", "--test-export")
+        wait_for((fixture / "ready").exists, 40)
+        albums = wait_for(catalog, 20)["albums"]
+        chosen_titles = {"重名相簿", "跨相簿", "空相簿"}
+        chosen = [a for a in albums if a["title"] in chosen_titles]
+        assert {a["title"]: a["count"] for a in chosen} == {"重名相簿": 2, "跨相簿": 1, "空相簿": 0}
+        assert all([f["title"] for f in a["folders"]] == ["导出测试", "第二层"] for a in chosen)
+        assert any(a["title"] == "不导出" and a["count"] == 1 for a in albums)
+        selected = json.dumps([album["id"] for album in chosen])
+        result = subprocess.run([GO, "export", *route, "--out", destination], input=selected,
+                                text=True, capture_output=True, check=True, timeout=40)
+        result = json.loads(result.stdout)
+    assert (result["status"], result["verified"], result["files"]) == ("complete", 3, 3)
+    report = json.loads(Path(result["report"]).read_text())
+    assert report["transport"] == "test-mux"
+    assert {a["title"]: a["id"] for a in report["albums"]} == {a["title"]: a["id"] for a in chosen}
+    nested = destination / "导出测试 (2)" / "第二层"
+    assert (occupied / "existing.txt").read_text() == "existing fixture"
+    assert (nested / "空相簿").is_dir() and not list((nested / "空相簿").iterdir())
+    for album in report["albums"]:
+        assert destination / album["path"] == nested / album["title"]
+        for asset in album["assets"]:
+            for resource in asset["resources"]:
+                data = (destination / album["path"] / resource["path"]).read_bytes()
+                proof = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+                assert resource["source"] == resource["received"] == resource["readback"] == proof
+    assert {p.read_bytes() for p in (nested / "重名相簿").iterdir()} == {first.read_bytes(), second.read_bytes()}
+    assert {p.name for p in (nested / "重名相簿").iterdir()} == {"sample.jpg", "sample (2).jpg"}
+    assert (nested / "跨相簿" / "sample.jpg").read_bytes() == first.read_bytes()
+    assert not list(destination.rglob("不导出"))
+    print("PASS PhotoKit USB export authorization, selection, nesting, empty albums, overlapping membership and three proofs",
+          flush=True)
 
 
 def main():
@@ -264,6 +327,7 @@ def main():
             print("PASS wrong key blocked, storage opt-in, new Wi-Fi album with 2 originals, USB resume unchanged", flush=True)
             from formats import exercise_formats
             exercise_formats(radio, flags, probe(0)["formats"], docs, container)
+            check_export(radio, docs, udid, test.test_key)
     finally:
         # This UUID can only come from the successful create above.
         subprocess.run(["xcrun", "simctl", "shutdown", udid], check=False)

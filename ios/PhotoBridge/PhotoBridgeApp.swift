@@ -10,9 +10,13 @@ struct PhotoBridgeApp: App {
 }
 
 private enum ConnectionPhase: Equatable {
-    case waiting, paused, disconnected, connected(LinkKind), receiving(LinkKind)
+    case waiting, paused, disconnected, connected(LinkKind), receiving(LinkKind), exporting
     var kind: LinkKind? {
-        switch self { case .connected(let k), .receiving(let k): return k; default: return nil }
+        switch self {
+        case .connected(let k), .receiving(let k): return k
+        case .exporting: return .usb
+        default: return nil
+        }
     }
     var title: String {
         switch self {
@@ -21,6 +25,7 @@ private enum ConnectionPhase: Equatable {
         case .disconnected: return "与 Mac 的连接已断开"
         case .connected(let via): return "已连接 Mac · " + via.label
         case .receiving(let via): return "正在接收 · " + via.label
+        case .exporting: return "正在导出 · USB"
         }
     }
 }
@@ -52,7 +57,10 @@ private final class ConnectionDisplay: ObservableObject {
     func set(_ next: ConnectionPhase) {
         timeout?.cancel()
         state = next
-        if case .receiving = next {} else { measure(nil) }
+        switch next {
+        case .receiving, .exporting: break
+        default: measure(nil)
+        }
         if case .connected = next {
             timeout = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(11)) } catch { return }
@@ -83,6 +91,7 @@ private struct ReceiverView: View {
         }
     }
     @StateObject private var display = ConnectionDisplay()
+    @StateObject private var exportAccess = AlbumExportAccess()
     private var useWireless: Bool {
         #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("--test-wifi") { return true }
@@ -214,6 +223,22 @@ private struct ReceiverView: View {
 
     private var footer: some View {
         VStack(spacing: 10) {
+            if usb && running && total == 0 && display.state != .exporting {
+                Button {
+                    if exportAccess.allowed {
+                        exportAccess.allowed = false
+                        message = "等待 Mac 发送"
+                    } else {
+                        Task {
+                            authorization = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                            exportAccess.allowed = authorization == .authorized && running
+                            message = exportAccess.allowed ? "在 Mac 上打开「从 iPhone 导出」" : "请在设置中授予照片完整访问权限"
+                        }
+                    }
+                } label: {
+                    Label(exportAccess.allowed ? "关闭导出访问" : "允许导出", systemImage: "square.and.arrow.up")
+                }.buttonStyle(.bordered).frame(maxWidth: .infinity, alignment: .leading)
+            }
             if total > 0 {
                 ProgressView(value: Double(count), total: Double(total))
                 Text("\(count) / \(total)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -223,7 +248,11 @@ private struct ReceiverView: View {
                 Image(systemName: state.kind?.symbol ?? (running ? "desktopcomputer" : "pause.circle"))
                     .font(.title3).foregroundStyle(state.kind == nil ? Color.secondary : Color.accentColor)
                 VStack(alignment: .leading, spacing: 4) {
-                    if case .receiving(let channel) = state, total > 0 {
+                    if state == .exporting {
+                        Text(message).font(.subheadline.weight(.semibold)).lineLimit(2)
+                        Text("导出速度：" + String(format: "%.2f MB/s", display.speed))
+                            .font(.subheadline.monospacedDigit())
+                    } else if case .receiving(let channel) = state, total > 0 {
                         Text(message).font(.subheadline.weight(.semibold)).lineLimit(2)
                         Text("接收速度：" + String(format: "%.2f MB/s", display.speed))
                             .font(.subheadline.monospacedDigit())
@@ -231,7 +260,7 @@ private struct ReceiverView: View {
                     } else {
                         Text(state.title).font(.subheadline.weight(.semibold))
                     }
-                    if running && !(total > 0 && state.kind != nil) {
+                    if running && state != .exporting && !(total > 0 && state.kind != nil) {
                         if useWireless, state.kind == nil, let ip = LAN.address {
                             Text("无线地址 " + ip).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
                         }
@@ -243,6 +272,8 @@ private struct ReceiverView: View {
                 Spacer()
                 Button(running ? "暂停" : "继续") {
                     pairing.close()
+                    exportAccess.allowed = false
+                    if display.state == .exporting { count = 0; total = 0 }
                     running.toggle()
                     display.set(running ? .waiting : .paused)
                     if running { message = "等待 Mac 发送" }
@@ -262,13 +293,13 @@ private struct ReceiverView: View {
                         ToolbarItem(placement: .topBarLeading) {
                             Button { settings = true } label: {
                                 Label("连接设置", systemImage: "slider.horizontal.3")
-                            }.disabled(total > 0 || display.state.kind != nil && count > 0)
+                            }.disabled(total > 0 || display.state == .exporting)
                         }
                     }
                     if usb && running {
                         ToolbarItem(placement: .topBarTrailing) {
                             Button("配对") { pairing.show(); showPairing = true }
-                                .disabled(secret.isEmpty || total > 0)
+                                .disabled(secret.isEmpty || total > 0 || display.state == .exporting)
                         }
                     }
                     if usb && !running {
@@ -349,6 +380,10 @@ private struct ReceiverView: View {
         }
         .onChange(of: phase) { _, phase in
             if phase == .active { authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite) }
+            if phase == .background {
+                exportAccess.allowed = false
+                if display.state == .exporting { count = 0; total = 0 }
+            }
             if phase != .active { pairing.close(); showPairing = false; display.set(.waiting) }
         }
         .alert("确认重置配对？", isPresented: $resetting) {
@@ -371,6 +406,12 @@ private struct ReceiverView: View {
                 return
             }
             #endif
+            #if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("--test-export") {
+                do { try await AlbumExportAccess.seedFixture(); exportAccess.allowed = true }
+                catch { message = "无法生成导出测试图库"; return }
+            }
+            #endif
             if usb {
                 do { secret = try pairingKey() }
                 catch { message = "无法读取配对密钥，请暂停后重置"; return }
@@ -378,7 +419,8 @@ private struct ReceiverView: View {
             display.set(.waiting)
             display.wifiWarning = useWireless ? "正在检查无线服务与本地网络权限…" : nil
             await loadHistory()
-            await worker.start(key: usb ? secret : nil, wireless: useWireless, share: shareSpace, display: display, report: { row in
+            await worker.start(key: usb ? secret : nil, wireless: useWireless, share: shareSpace,
+                               display: display, exportAccess: exportAccess, report: { row in
                 reports.removeAll { $0.id == row.id }
                 reports.insert(row, at: 0)
             }) { text, n, all in
@@ -420,7 +462,8 @@ private final class Worker {
     }
     #endif
 
-    func start(key: Data?, wireless: Bool, share: Bool, display: ConnectionDisplay, report: @escaping @MainActor (ReceiveReport) -> Void, update: @escaping @MainActor (String, Int, Int) -> Void) async {
+    func start(key: Data?, wireless: Bool, share: Bool, display: ConnectionDisplay, exportAccess: AlbumExportAccess,
+               report: @escaping @MainActor (ReceiveReport) -> Void, update: @escaping @MainActor (String, Int, Int) -> Void) async {
         // Wait for a cancelled pass to leave any synchronous PhotoKit transaction.
         while busy {
             do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
@@ -454,7 +497,13 @@ private final class Worker {
                             }
                         }
                         guard let inbox else { throw Failure.network }
-                        transfer = try await USBChannel.receive(inbox, secret: key, share: share)
+                        transfer = try await USBChannel.receive(inbox, secret: key, share: share) { channel in
+                            await exportAccess.serve(channel, measure: { meter in
+                                if meter != nil { display.set(.exporting) }
+                                else { display.set(.connected(.usb)) }
+                                display.measure(meter)
+                            }, update: update)
+                        }
                         connectionInterrupted = false
                         if let link = transfer.link { display.set(.receiving(link)) }
                         wired = transfer
@@ -520,6 +569,11 @@ private final class Worker {
                     lastCommand = command.id
                     if transfer.ended { continue }
                 }
+            } catch LinkSignal.exportFinished {
+                connectionInterrupted = false
+                if Task.isCancelled { return }
+                display.set(.connected(.usb))
+                continue
             } catch LinkSignal.heartbeat(let kind, let capacity) {
                 display.set(.connected(kind))
                 if connectionInterrupted {

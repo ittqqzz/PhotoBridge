@@ -24,7 +24,7 @@ func main() {
 		if errors.Is(err, errPair) {
 			os.Exit(13)
 		}
-		if errors.Is(err, errVersion) {
+		if errors.Is(err, errVersion) || errors.Is(err, errExportVersion) {
 			os.Exit(14)
 		}
 		if errors.Is(err, errSpace) {
@@ -41,7 +41,7 @@ func run(args []string) error {
 }
 func runWithDialog(args []string, dialog folderDialog) error {
 	if len(args) < 1 {
-		return errors.New("use probe, wifi, samples, sync, scan, refresh, plan, enroll, pair, usb-devices, usb, serve, status, report, resume or retry")
+		return errors.New("use probe, wifi, samples, sync, scan, refresh, plan, enroll, pair, usb-devices, usb, export-albums, export, serve, status, report, resume or retry")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	formats := f.String("formats", "", "image source UTIs of the paired receiver")
@@ -63,7 +63,7 @@ func runWithDialog(args []string, dialog folderDialog) error {
 	f.StringVar(&usb.device, "device", "", "USB device identifier from usb-devices")
 	f.BoolVar(&usb.once, "once", args[0] == "sync", "stop after a transfer pass and print status")
 	f.StringVar(&usb.testMux, "test-mux", "", "synthetic simulator/offline test socket only")
-	out := f.String("out", "", "new samples directory")
+	out := f.String("out", "", "samples or album export directory")
 	port := f.Int("port", 0, "loopback port (0 = dynamic)")
 	paths := f.Bool("paths", false, "include titles in plan or relative paths and titles in report")
 	f.Bool("json", true, "JSON is the default")
@@ -77,6 +77,8 @@ func runWithDialog(args []string, dialog folderDialog) error {
 		return errors.New("无线参数只适用于 wifi、probe 或配对")
 	}
 	switch args[0] {
+	case "export-albums", "export":
+		return runAlbumExport(usb, args[0] == "export-albums", *out)
 	case "probe":
 		return probeDevice(usb, *required)
 	case "pair", "enroll":
