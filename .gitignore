@@ -1,0 +1,50 @@
+# Local builds, test fixtures and migration jobs
+.local/
+.build/
+DerivedData/
+*.app/
+*.xcarchive/
+*.xcresult/
+*.ipa
+*.dSYM/
+*.log
+*.sqlite*
+/photobridge
+__pycache__/
+*.pyc
+
+# macOS and Xcode user settings
+.DS_Store
+xcuserdata/
+*.xcuserstate
+/ios/Signing.local.xcconfig
+
+# Signing, pairing secrets and app-generated task evidence
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.key.confirm
+*.p8
+*.p12
+*.mobileprovision
+*.provisionprofile
+*.cer
+pairing.json
+events.jsonl
+usb-device.json
+usb-link.json
+receiver.json
+receipts/
+*.partial
+
+# Keep original photo files out of source control. Only reviewed UI and
+# application artwork are expected in these two locations.
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[pP][nN][gG]
+*.[hH][eE][iI][cC]
+*.[hH][eE][iI][fF]
+!docs/prototypes/*.png
+!ios/PhotoBridge/Assets.xcassets/AppIcon.appiconset/PhotoBridge.png
